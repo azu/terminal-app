@@ -1,0 +1,70 @@
+# A release: push a tag like v0.1.0. This builds terminal-app (universal: Apple silicon and
+# Intel) with the tag's version, publishes the GitHub release with the archive and its
+# SHA-256 (what scripts/install.sh downloads), then points the Homebrew formula in
+# frkcn/homebrew-tap at it (brew install frkcn/tap/terminal-app). The tap is only written while
+# this repository is public, with a deploy key that can push to the tap only, saved here as
+# the TAP_DEPLOY_KEY secret.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        id: build
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          sed -i '' "s/^let terminalAppVersion = .*/let terminalAppVersion = \"$v\"/" Sources/terminal-app/Version.swift
+          swift build -c release --arch arm64 --arch x86_64 --product terminal-app
+          bin="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/terminal-app"
+          lipo -info "$bin"
+          "$bin" --version | grep -q "terminal-app $v"
+          mkdir -p dist/pkg
+          cp "$bin" README.md dist/pkg/
+          name=terminal-app-darwin-universal.tar.gz
+          tar -C dist/pkg -czf "dist/$name" .
+          sha=$(shasum -a 256 "dist/$name" | cut -d' ' -f1)
+          echo "$sha  $name" > "dist/$name.sha256"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "archive=$name" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            $([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease) \
+            "dist/${{ steps.build.outputs.archive }}" "dist/${{ steps.build.outputs.archive }}.sha256"
+
+      - name: Update the Homebrew formula
+        # Only once the repository is public (the formula downloads from it), and not for
+        # pre-releases (v0.2.0-rc.1).
+        if: ${{ !github.event.repository.private && !contains(github.ref_name, '-') }}
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+          VERSION: ${{ steps.build.outputs.version }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+        run: |
+          install -d -m 0700 ~/.ssh
+          (umask 077; printf '%s\n' "$TAP_DEPLOY_KEY" > ~/.ssh/tap)
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/tap -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone --depth 1 git@github.com:frkcn/homebrew-tap.git tap
+          mkdir -p tap/Formula
+          sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$SHA256/g" .github/homebrew/terminal-app.rb > tap/Formula/terminal-app.rb
+          cd tap
+          git add Formula/terminal-app.rb
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "terminal-app $VERSION"
+          # The tap is shared (regent's release writes Formula/regent.rb): if it moved, rebase and retry.
+          for i in 1 2 3; do git push && break; git pull --rebase; sleep 2; done
+          rm -f ~/.ssh/tap

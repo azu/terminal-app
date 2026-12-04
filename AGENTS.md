@@ -13,7 +13,7 @@ swift build -c release                                   # binary: .build/releas
 TERMINAL_APP_DEBUG=1 .build/release/terminal-app open Calculator   # verbose log
 tail -f ~/Library/Logs/terminal-app.log                  # all logging goes here (stdout is the picture)
 ./scripts/test.sh                                        # end-to-end test, from a Rex pane
-./scripts/install.sh                                     # build + install to ~/.local/bin + Rex commands
+./scripts/install.sh                                     # build (or download a release), install to ~/.local/bin, agent skill
 terminal-app rex install / rex uninstall                 # the Rex command-palette commands (RexPlugin.swift)
 ```
 

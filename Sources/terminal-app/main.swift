@@ -71,6 +71,8 @@ func usage(_ code: Int32) -> Never {
       --window TITLE   show the app's window whose title contains TITLE
     terminal-app rex install     add "Open App in a Pane" to Rex's command palette
     terminal-app skill setup     teach agents (Claude Code, Codex…) to use terminal-app
+    terminal-app update          install the latest release
+    terminal-app --version
 
     For agents and scripts, on the app in a running pane:
     \(Agent.usage)
@@ -604,6 +606,7 @@ final class Session {
         let off = enabled.map { !$0 } ?? (Focus.focusedPID() == target.pid)
         guard off != switcherOff else { return }
         switcherOff = off
+        if ProcessInfo.processInfo.environment["TA_NO_SWITCHER"] != nil { return }
         SkyLight.setAppSwitcher(enabled: !off)
     }
 
@@ -731,6 +734,28 @@ if CommandLine.arguments.count >= 2 {
         case ["rex", "install"]: try RexPlugin.install(); exit(0)
         case ["rex", "uninstall"]: try RexPlugin.uninstall(); exit(0)
         case ["--list-apps"]: RexPlugin.listApps(); exit(0)
+        case ["--version"], ["version"]: print("terminal-app \(terminalAppVersion)"); exit(0)
+        case ["update"]:
+            // Installed with Homebrew (bin/terminal-app links into its Cellar): brew upgrades it.
+            if let me = Bundle.main.executableURL?.resolvingSymlinksInPath().path, me.contains("/Cellar/") {
+                let brew = me.components(separatedBy: "/Cellar/")[0] + "/bin/brew"
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: brew)
+                p.arguments = ["upgrade", "terminal-app"]
+                try p.run(); p.waitUntilExit(); exit(p.terminationStatus)
+            }
+            // Replace this copy, wherever it was installed.
+            let installer = ProcessInfo.processInfo.environment["TERMINAL_APP_INSTALLER_URL"]
+                ?? "https://raw.githubusercontent.com/frkcn/terminal-app/main/scripts/install.sh"
+            var env = ProcessInfo.processInfo.environment
+            if env["TERMINAL_APP_INSTALL_DIR"] == nil, let me = Bundle.main.executableURL?.resolvingSymlinksInPath() {
+                env["TERMINAL_APP_INSTALL_DIR"] = me.deletingLastPathComponent().path
+            }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", "curl -fsSL \"$0\" | sh", installer]
+            p.environment = env
+            try p.run(); p.waitUntilExit(); exit(p.terminationStatus)
         case ["skill", "setup"]: try Skill.setup(); exit(0)
         case ["skill", "remove"]: Skill.remove(); exit(0)
         case ["skill", "status"]: Skill.status(); exit(0)

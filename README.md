@@ -4,17 +4,27 @@ Run a native macOS app inside a terminal pane, as if the pane were its own littl
 machine. Swift, no Electron.
 
 ```sh
-./scripts/install.sh       # builds it, installs ~/.local/bin/terminal-app, adds the Rex commands
+curl -fsSL https://raw.githubusercontent.com/frkcn/terminal-app/main/scripts/install.sh | sh
+brew install frkcn/tap/terminal-app       # or with Homebrew
 ```
 
-Then, in a Rex pane:
+`terminal-app update` updates it either way (with Homebrew: `brew upgrade terminal-app`). Use
+one of the two: an install in ~/.local/bin hides Homebrew's if it comes first in your PATH.
+
+Then, for Rex's command palette (cmd+shift+p → **Terminal App: Open App in a Pane…**):
+
+```sh
+terminal-app rex install                    # terminal-app rex uninstall removes it
+```
+
+Use it in a Rex pane:
 
 ```sh
 terminal-app open Calculator
 ```
 
-or from Rex's command palette (cmd+shift+p): **Terminal App: Open App in a Pane…** opens it
-in a new pane to the right, which closes when the app does. `terminal-app rex uninstall` removes the commands.
+or, after `terminal-app rex install`, from Rex's command palette: it opens in a new pane to the
+right, which closes when the app does.
 
 In the pane: the window's **red button** or **ctrl+q** closes it (see Closing below),
 **ctrl+esc** gives the keyboard back to Rex. cmd+W and cmd+Q work as usual.
