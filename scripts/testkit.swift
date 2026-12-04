@@ -19,6 +19,11 @@ func all(_ e: AXUIElement) -> [AXUIElement] {
 func app(_ name: String) -> AXUIElement? {
     NSWorkspace.shared.runningApplications.first { $0.localizedName == name }.map { AXUIElementCreateApplication($0.processIdentifier) }
 }
+/// The app's window whose title contains `title` (other windows of the app are the user's).
+func window(_ name: String, _ title: String) -> AXUIElement? {
+    (app(name).flatMap { attr($0, kAXWindowsAttribute) as? [AXUIElement] } ?? [])
+        .first { (attr($0, kAXTitleAttribute) as? String)?.contains(title) == true }
+}
 
 switch args.first {
 case "move":   // move X Y
@@ -45,11 +50,11 @@ case "calc":   // the Calculator's display text
     let texts = app("Calculator").map(all)?.filter { (attr($0, kAXRoleAttribute) as? String) == kAXStaticTextRole }
         .compactMap { attr($0, kAXValueAttribute) as? String } ?? []
     print(texts.joined(separator: " | "))
-case "selected": // TextEdit's selected text
-    let s = app("TextEdit").map(all)?.compactMap { attr($0, kAXSelectedTextAttribute) as? String }.first { !$0.isEmpty }
+case "selected": // selected text in TextEdit's window titled TITLE
+    let s = window("TextEdit", args[1]).map(all)?.compactMap { attr($0, kAXSelectedTextAttribute) as? String }.first { !$0.isEmpty }
     print(s ?? "")
-case "visible": // first visible character in TextEdit's text
-    for e in app("TextEdit").map(all) ?? [] where (attr(e, kAXRoleAttribute) as? String) == kAXTextAreaRole {
+case "visible": // first visible character in TextEdit's window titled TITLE
+    for e in window("TextEdit", args[1]).map(all) ?? [] where (attr(e, kAXRoleAttribute) as? String) == kAXTextAreaRole {
         var r = CFRange(); if let v = attr(e, kAXVisibleCharacterRangeAttribute) { AXValueGetValue(v as! AXValue, .cfRange, &r) }
         print(r.location); break
     }

@@ -80,13 +80,13 @@ open -g -a TextEdit "$DOC"; sleep 1
 start open --window test-doc.txt TextEdit && ok "starts" || bad "starts"
 calibrate
 "$KIT" drag $(at 8 37) 80; sleep 0.3
-check "drag selects" "$("$KIT" selected | cut -c 1-5)" "ALPHA"
+check "drag selects" "$("$KIT" selected test-doc.txt | cut -c 1-5)" "ALPHA"
 read -r X0 Y0 <<< "$(grep geometry "$LOG" | tail -1 | sed -E 's/.*window=([-0-9]+),([-0-9]+).*/\1 \2/')"
 "$KIT" drag $(at 300 12) 120; sleep 0.8
 read -r X1 Y1 <<< "$(grep geometry "$LOG" | tail -1 | sed -E 's/.*window=([-0-9]+),([-0-9]+).*/\1 \2/')"
 check "title bar doesn't move it" "$X1,$Y1" "$X0,$Y0"
 "$KIT" scroll $(at 300 300) -40 40; sleep 0.5
-[ "$("$KIT" visible)" -gt 0 ] && ok "scrolls" || bad "scrolls"
+[ "$("$KIT" visible test-doc.txt)" -gt 0 ] && ok "scrolls" || bad "scrolls"
 rex send-key -b "$PANE" ctrl+q; sleep 1
 osascript -e 'tell application "TextEdit" to close (every document whose name is "test-doc.txt") saving no' >/dev/null 2>&1
 

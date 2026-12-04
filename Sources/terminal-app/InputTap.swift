@@ -188,7 +188,14 @@ final class InputTap {
             if let off = g.offset { e.location = map(e.location, rexOrigin: c.rexOrigin, offset: off, g: g) }
             return pass(e)
         }
-        guard isDown, let hit = hitPane(e.location) else { return pass(e) }
+        guard isDown, let hit = hitPane(e.location) else {
+            if isDown, debugInput {
+                let g = lock.withLock { $0 }
+                let top = topWindow(at: e.location)
+                log("press at \(e.location) not on the pane: top \(top.map { "\($0.owner) \($0.id)" } ?? "-"), Rex window \(g.rexWindow), offset \(g.offset.map { "\($0)" } ?? "-")")
+            }
+            return pass(e)
+        }
         if Focus.focusedPID() != targetPID { SkyLight.setFront(pid: targetPID, windowID: targetWindow) }
         DispatchQueue.main.async(execute: onPress)
         if lock.withLock({ $0.layout.closeButton }).insetBy(dx: -2, dy: -2).contains(hit.point) {
@@ -255,12 +262,15 @@ final class InputTap {
             scrollOK = (now, origin)
         }
         let g = lock.withLock { $0 }
+        if debugInput, now - lastScrollLog > 0.5, origin == nil || g.offset == nil { lastScrollLog = now; log("scroll not over the pane (origin \(origin.map { "\($0)" } ?? "-"), offset \(g.offset.map { "\($0)" } ?? "-"))") }
         guard let origin, let off = g.offset,
               CGRect(origin: CGPoint(x: origin.x + off.x, y: origin.y + off.y), size: g.layout.content.size).contains(e.location)
         else { return pass(e) }
         e.location = map(e.location, rexOrigin: origin, offset: off, g: g)
+        if debugInput, now - lastScrollLog > 0.5 { lastScrollLog = now; log("scroll -> \(e.location)") }
         return pass(e)
     }
+    private var lastScrollLog: TimeInterval = 0
 
     /// Rex's window origin if `p` is over the pane and Rex's window is the one on top there.
     private func paneHitOrigin(_ p: CGPoint) -> CGPoint? {

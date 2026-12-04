@@ -26,13 +26,22 @@ final class KittyRenderer {
 
     init(tty: TTY) { self.tty = tty }
 
-    /// Clears everything; the next frame is sent in full.
-    func reset(cellWidth: Int, cellHeight: Int) {
+    /// The pane's size in pixels: nothing is drawn beyond it (a frame from before a resize
+    /// can be larger than the pane).
+    private var limitW = Int.max, limitH = Int.max
+    private var tileCount = 0
+
+    /// After a resize: the next frame is sent in full, in place of the old one (no clearing,
+    /// so nothing flashes). Only a new cell size starts from a clean screen.
+    func reset(cellWidth: Int, cellHeight: Int, paneWidth: Int, paneHeight: Int) {
+        limitW = max(paneWidth, 1); limitH = max(paneHeight, 1)
+        needsFull = true
+        guard cellWidth != cellW || cellHeight != cellH else { return }
         cellW = max(cellWidth, 1)
         cellH = max(cellHeight, 1)
         tileW = cellW * max(1, 256 / cellW)
         tileH = cellH * max(1, 144 / cellH)
-        needsFull = true
+        frameW = 0; frameH = 0; tileCount = 0
         tty.write("\u{1b}_Ga=d,d=A,q=2\u{1b}\\\u{1b}[2J")
     }
 
@@ -42,21 +51,24 @@ final class KittyRenderer {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
-        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        let w = min(CVPixelBufferGetWidth(pb), limitW), h = min(CVPixelBufferGetHeight(pb), limitH)
         let bpr = CVPixelBufferGetBytesPerRow(pb)
         let src = base.assumingMemoryBound(to: UInt8.self)
-
-        if w != frameW || h != frameH || prev.count != w * h * 4 {
-            frameW = w; frameH = h
-            prev = [UInt8](repeating: 0, count: w * h * 4)
-            needsFull = true
-            tty.write("\u{1b}_Ga=d,d=A,q=2\u{1b}\\")
-        }
 
         var out: [UInt8] = []
         out.reserveCapacity(1 << 18)
         out += Array("\u{1b}[?2026h".utf8)
         let cols = (w + tileW - 1) / tileW, rows = (h + tileH - 1) / tileH
+        if w != frameW || h != frameH || prev.count != w * h * 4 {
+            frameW = w; frameH = h
+            prev = [UInt8](repeating: 0, count: w * h * 4)
+            needsFull = true
+            // Same frame (synchronized update): tiles that no longer exist go, the rest are replaced.
+            for id in stride(from: cols * rows + 1, through: tileCount, by: 1) {
+                out += Array("\u{1b}_Ga=d,d=I,i=\(id),q=2\u{1b}\\".utf8)
+            }
+            tileCount = cols * rows
+        }
         var changed = 0
         let full = needsFull
 

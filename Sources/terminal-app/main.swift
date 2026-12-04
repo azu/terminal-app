@@ -111,6 +111,10 @@ final class Session {
     /// A frame the window had at the last watchdog tick that isn't where it belongs.
     private var lastOddFrame: CGRect?
     private var goneTicks = 0
+    private var lastRelayout = Date.distantPast
+    /// Capture configuration waiting to be applied (only the newest one matters).
+    private var pendingConfig: SCStreamConfiguration?
+    private var configInFlight = false
     /// The window's close button in the pane was clicked.
     private var closedFromPane = false
     /// The app's windows when the pane started: the pane never takes one of those over.
@@ -194,7 +198,7 @@ final class Session {
             log("capture stopped: \(err)")
             DispatchQueue.main.async { self?.shutdown(message: "capture stopped: \(err.localizedDescription)") }
         }
-        pump.queue.sync { renderer.reset(cellWidth: size.cellWidth, cellHeight: size.cellHeight) }
+        pump.queue.sync { renderer.reset(cellWidth: size.cellWidth, cellHeight: size.cellHeight, paneWidth: size.width, paneHeight: size.height) }
         // Only the app's windows on the pane's display.
         let filter = captureFilter(scDisplay)
         try await capture.start(filter: filter, config: captureConfig())
@@ -293,12 +297,14 @@ final class Session {
         var f = target.frame(fresh: true)
         if abs(f.width - pane.width) > 1 || abs(f.height - pane.height) > 1 {
             target.setSize(pane)
-            f = target.waitForFrame { abs($0.width - pane.width) < 2 && abs($0.height - pane.height) < 2 }
+            // Most apps resize while the call is answered; one that doesn't is fixed-size (or
+            // slow: the watchdog catches up).
+            f = target.waitForFrame(timeout: 0.04) { abs($0.width - pane.width) < 2 && abs($0.height - pane.height) < 2 }
         }
         let origin = origin(for: f.size)
         if abs(f.minX - origin.x) > 1 || abs(f.minY - origin.y) > 1 {
             target.setPosition(origin)
-            f = target.waitForFrame { abs($0.minX - origin.x) < 2 && abs($0.minY - origin.y) < 2 }
+            f = target.waitForFrame(timeout: 0.04) { abs($0.minX - origin.x) < 2 && abs($0.minY - origin.y) < 2 }
         }
         // Where it belongs, for the size it ended up with (a window still animating in can
         // grow after this); the watchdog puts it there.
@@ -349,18 +355,35 @@ final class Session {
             swapDisplay(); return
         }
         let oldSize = contentRect.size
+        let t = Date()
         placeWindow()
+        if debugInput { log(String(format: "relayout %.0fms", Date().timeIntervalSince(t) * 1000)) }
         let size = tty.size()
         pump.queue.async {
-            self.renderer.reset(cellWidth: size.cellWidth, cellHeight: size.cellHeight)
+            self.renderer.reset(cellWidth: size.cellWidth, cellHeight: size.cellHeight, paneWidth: size.width, paneHeight: size.height)
             if let last = self.pump.last { self.renderer.render(last) }
         }
         inputTap?.setLayout(layoutForTap())
         // A different pane size means the pane may have moved inside Rex: learn it again.
         if oldSize != contentRect.size { inputTap?.invalidate() }
         // Only the configuration changes; updating the filter can be refused by TCC.
-        let config = captureConfig()
-        Task { await capture.update(filter: nil, config: config) }
+        updateCapture(captureConfig())
+    }
+
+    /// Applies capture configurations one at a time, skipping any that a newer one replaced.
+    private func updateCapture(_ config: SCStreamConfiguration) {
+        pendingConfig = config
+        guard !configInFlight else { return }
+        configInFlight = true
+        Task {
+            while let next = await MainActor.run(body: { () -> SCStreamConfiguration? in
+                let c = pendingConfig; pendingConfig = nil
+                if c == nil { configInFlight = false }
+                return c
+            }) {
+                await capture.update(filter: nil, config: next)
+            }
+        }
     }
 
     /// Moves the app to a new display that fits the pane. The pane keeps showing the last
@@ -368,7 +391,9 @@ final class Session {
     private func swapDisplay() {
         swapping = true
         let t = Date()
-        let size = CGSize(width: paneSize().width, height: paneSize().height + 40), scale = Int(scale)
+        // As large as Rex's window: the pane can't outgrow it, so this is the last swap.
+        let rex = RexLocator.rexWindow()?.frame.size ?? .zero
+        let size = CGSize(width: max(paneSize().width, rex.width), height: max(paneSize().height, rex.height) + 40), scale = Int(scale)
         Task {
             guard let (nvd, nsc, content) = await VirtualDisplay.make(name: "Rex pane · \(appName)", size: size, scale: scale) else {
                 log("couldn't make a larger display; the pane shows a crop")
@@ -398,7 +423,7 @@ final class Session {
             await MainActor.run {
                 swapping = false
                 let size = tty.size()
-                pump.queue.async { self.renderer.reset(cellWidth: size.cellWidth, cellHeight: size.cellHeight) }
+                pump.queue.async { self.renderer.reset(cellWidth: size.cellWidth, cellHeight: size.cellHeight, paneWidth: size.width, paneHeight: size.height) }
                 if relayoutDeferred { relayoutDeferred = false; relayout() }
             }
         }
@@ -408,8 +433,7 @@ final class Session {
     private func placeAndUpdate() {
         placeWindow()
         inputTap?.setLayout(layoutForTap())
-        let config = captureConfig()
-        Task { await capture.update(filter: nil, config: config) }
+        updateCapture(captureConfig())
     }
 
     // MARK: Input
@@ -467,7 +491,10 @@ final class Session {
         }
         signal(SIGWINCH, SIG_IGN)
         let w = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .main)
-        w.setEventHandler { [unowned self] in self.scheduleRelayout() }
+        w.setEventHandler { [unowned self] in
+            if debugInput { log("SIGWINCH \(self.tty.size().width)x\(self.tty.size().height)") }
+            self.scheduleRelayout()
+        }
         w.resume()
         sources.append(w)
         // Displays added, removed or moved (ours included): the private display may have moved.
@@ -478,11 +505,15 @@ final class Session {
         }, Unmanaged.passUnretained(self).toOpaque())
     }
 
+    /// Follows a pane being resized at the display's frame rate: right away, then at most
+    /// once per frame, always ending on the latest size.
     private func scheduleRelayout() {
         guard !relayoutPending else { return }
+        let wait = max(0, lastRelayout.addingTimeInterval(1.0 / 60).timeIntervalSinceNow)
         relayoutPending = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
             self.relayoutPending = false
+            self.lastRelayout = Date()
             self.relayout()
         }
     }
@@ -613,7 +644,11 @@ Task {
         // (0.5-2.5 s together) overlap the app launch and the window lookup.
         // Sized to the pane (plus a menu bar), at the scale of the screen Rex is on.
         let scale = RexLocator.scale() ?? 2, tsize = TTY().size()
-        let paneSize = CGSize(width: CGFloat(tsize.width / scale), height: CGFloat(tsize.height / scale) + 40)
+        // Room to grow: as large as Rex's window (no pane is larger), but at most 1280 pt wide,
+        // where a display starts to make startup slow. Resizing the pane within that is smooth.
+        let rex = RexLocator.rexWindow()?.frame.size ?? .zero
+        let paneSize = CGSize(width: max(CGFloat(tsize.width / scale), min(rex.width, 1280)),
+                              height: max(CGFloat(tsize.height / scale), rex.height) + 40)
         let displayTask = Task.detached { await VirtualDisplay.make(name: "Rex pane · \(name)", size: paneSize, scale: scale) }
         let (app, launched) = try await resolveApp(name, launchHidden: true)
         // A document: opened with the app in the background; the pane shows its window.
