@@ -1,0 +1,64 @@
+// Test helper for scripts/test.sh: real mouse input and Accessibility reads.
+import AppKit
+
+let args = Array(CommandLine.arguments.dropFirst())
+func num(_ i: Int) -> Double { Double(args[i])! }
+func post(_ type: CGEventType, _ p: CGPoint, clicks: Int64 = 1) {
+    let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left)!
+    e.setIntegerValueField(.mouseEventClickState, value: clicks)
+    e.post(tap: .cghidEventTap)
+}
+func attr(_ e: AXUIElement, _ a: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil
+}
+func all(_ e: AXUIElement) -> [AXUIElement] {
+    let kids = attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    return [e] + kids.flatMap(all)
+}
+func app(_ name: String) -> AXUIElement? {
+    NSWorkspace.shared.runningApplications.first { $0.localizedName == name }.map { AXUIElementCreateApplication($0.processIdentifier) }
+}
+
+switch args.first {
+case "move":   // move X Y
+    post(.mouseMoved, CGPoint(x: num(1), y: num(2)))
+case "click":  // click X Y
+    let p = CGPoint(x: num(1), y: num(2))
+    post(.mouseMoved, p); usleep(30_000)
+    post(.leftMouseDown, p); usleep(40_000)
+    post(.leftMouseUp, p)
+case "drag":   // drag X Y DX: press, move right DX in steps, release
+    let p = CGPoint(x: num(1), y: num(2)), dx = num(3)
+    post(.mouseMoved, p); usleep(30_000)
+    post(.leftMouseDown, p); usleep(60_000)
+    for i in 1...10 { post(.leftMouseDragged, CGPoint(x: p.x + dx * Double(i) / 10, y: p.y)); usleep(20_000) }
+    post(.leftMouseUp, CGPoint(x: p.x + dx, y: p.y))
+case "scroll": // scroll X Y DY N
+    let p = CGPoint(x: num(1), y: num(2))
+    post(.mouseMoved, p)
+    for _ in 0..<Int(num(4)) {
+        let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(num(3)), wheel2: 0, wheel3: 0)!
+        e.location = p; e.post(tap: .cghidEventTap); usleep(16_000)
+    }
+case "calc":   // the Calculator's display text
+    let texts = app("Calculator").map(all)?.filter { (attr($0, kAXRoleAttribute) as? String) == kAXStaticTextRole }
+        .compactMap { attr($0, kAXValueAttribute) as? String } ?? []
+    print(texts.joined(separator: " | "))
+case "selected": // TextEdit's selected text
+    let s = app("TextEdit").map(all)?.compactMap { attr($0, kAXSelectedTextAttribute) as? String }.first { !$0.isEmpty }
+    print(s ?? "")
+case "visible": // first visible character in TextEdit's text
+    for e in app("TextEdit").map(all) ?? [] where (attr(e, kAXRoleAttribute) as? String) == kAXTextAreaRole {
+        var r = CFRange(); if let v = attr(e, kAXVisibleCharacterRangeAttribute) { AXValueGetValue(v as! AXValue, .cfRange, &r) }
+        print(r.location); break
+    }
+case "rex":    // Rex's main window: X Y W H
+    let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    let r = infos.filter { ($0[kCGWindowOwnerName as String] as? String) == "Rex" && ($0[kCGWindowLayer as String] as? Int) == 0 }
+        .compactMap { CGRect(dictionaryRepresentation: $0[kCGWindowBounds as String] as! CFDictionary) }
+        .max { $0.width * $0.height < $1.width * $1.height }
+    if let r { print(Int(r.minX), Int(r.minY), Int(r.width), Int(r.height)) }
+default:
+    print("usage: testkit move|click|drag|scroll|calc|selected|visible|rex ...")
+}

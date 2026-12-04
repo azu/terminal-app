@@ -1,0 +1,46 @@
+# Build output
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# Private notes: planning, research, docs drafts, agent/AI files (never published)
+/docs/
+/notes/
+/planning/
+/research/
+/scratch/
+/tmp/
+*.plan.md
+*.notes.md
+TODO.md
+NOTES.md
+PLAN.md
+CLAUDE.md
+AGENTS.md
+.claude/
+.cursor/
+
+# Screenshots, recordings, logs
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.mov
+*.mp4
+*.log
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+*.p12
