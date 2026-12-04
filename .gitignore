@@ -12,7 +12,7 @@ xcuserdata/
 .idea/
 *.swp
 
-# Private notes: planning, research, docs drafts, agent/AI files (never published)
+# Private notes: planning, research, docs drafts (never published)
 /docs/
 /notes/
 /planning/
@@ -24,10 +24,10 @@ xcuserdata/
 TODO.md
 NOTES.md
 PLAN.md
-CLAUDE.md
-AGENTS.md
-.claude/
-.cursor/
+
+# Agent files are shared (CLAUDE.md, AGENTS.md, .claude/skills/), but not personal settings
+.claude/settings.local.json
+.claude/*.local.*
 
 # Screenshots, recordings, logs
 *.png
