@@ -4,11 +4,17 @@ Run a native macOS app inside a terminal pane, as if the pane were its own littl
 machine. Swift, no Electron.
 
 ```sh
-swift build -c release
-.build/release/terminal-app open Calculator               # in a Rex pane
-.build/release/terminal-app open --window notes.txt TextEdit
-rex split --split=right -- "$PWD/.build/release/terminal-app" open "Sublime Text"
+./scripts/install.sh       # builds it, installs ~/.local/bin/terminal-app, adds the Rex commands
 ```
+
+Then, in a Rex pane:
+
+```sh
+terminal-app open Calculator
+```
+
+or from Rex's command palette (cmd+shift+p): **Terminal App: Open App in a Pane…** opens it
+in a new pane to the right, which closes when the app does. `terminal-app rex uninstall` removes the commands.
 
 In the pane: the window's **red button** or **ctrl+q** closes it (see Closing below),
 **ctrl+esc** gives the keyboard back to Rex. cmd+W and cmd+Q work as usual.
@@ -55,6 +61,13 @@ In the pane: the window's **red button** or **ctrl+q** closes it (see Closing be
    becomes the active app, so the real keyboard goes straight to it: shortcuts, input
    methods, dead keys. While it's active the tap takes
    **ctrl+q**, **ctrl+esc**, and drops cmd+M, cmd+H and ctrl+cmd+F (the pane is the window).
+   Rex's own shortcuts still work: the first key of each of Rex's bindings (`rex keymap`,
+   e.g. a leader key like cmd+;) and the command palette (cmd+shift+p) give the keyboard back
+   to Rex and are pressed again there.
+   The app switcher (cmd+tab) is off while the app has the keyboard: only that app runs in
+   the pane. It's a system hot key, so it's switched off for the session and back on as soon
+   as the keyboard leaves the app or the pane closes (each pane also turns it on at start,
+   in case one crashed).
 7. **Launching.** An app the pane launches starts hidden; its window is moved to the
    pane's display before it's shown, so it never appears on the desktop. The display is
    made in parallel with the launch: first frame ~0.3 s after the window exists. Only the
@@ -70,6 +83,26 @@ In the pane: the window's **red button** or **ctrl+q** closes it (see Closing be
      as with its red button: unsaved documents still ask to save.
    - A window that already existed goes back where it was, at its real size.
    Rex gets the keyboard back and stays on stage.
+
+## For agents and scripts
+
+Use the app in a pane from the command line, like a simulator, without touching the mouse or
+keyboard:
+
+```sh
+terminal-app ls                     # panes running an app
+terminal-app screenshot             # PNG of the app's window
+terminal-app ui                     # its controls: #id, role, label, value, frame, actions
+terminal-app press "Save"           # by label or #id
+terminal-app tap 120 340            # the control at a window point
+terminal-app type "hello"           # into the focused text field
+terminal-app key cmd+s              # a menu shortcut (other keys activate the app)
+terminal-app scroll down
+```
+
+`--pane NAME|BLOCK|PID` picks a pane. Through Accessibility; pixel-precise clicks on
+non-controls (canvases, games) aren't supported. `terminal-app skill setup` (run by the
+installer) teaches Claude Code, Codex and other agents to use it.
 
 ## Permissions
 

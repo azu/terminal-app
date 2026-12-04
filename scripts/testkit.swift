@@ -46,6 +46,30 @@ case "scroll": // scroll X Y DY N
         let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(num(3)), wheel2: 0, wheel3: 0)!
         e.location = p; e.post(tap: .cghidEventTap); usleep(16_000)
     }
+case "key":    // key CODE [cmd] [shift] [ctrl] [alt]: press and release a key
+    var flags = CGEventFlags()
+    for m in args.dropFirst(2) {
+        switch m { case "cmd": flags.insert(.maskCommand); case "shift": flags.insert(.maskShift)
+        case "ctrl": flags.insert(.maskControl); case "alt": flags.insert(.maskAlternate); default: break }
+    }
+    for down in [true, false] {
+        let e = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(num(1)), keyDown: down)!
+        e.flags = flags; e.post(tap: .cghidEventTap); usleep(30_000)
+    }
+case "switcher": // hold cmd, press tab: prints "shown" if the app switcher appears
+    func dockWindows() -> Set<Int> {
+        Set((CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
+            .filter { ($0[kCGWindowOwnerName as String] as? String) == "Dock" }.compactMap { $0[kCGWindowNumber as String] as? Int })
+    }
+    let before = dockWindows()
+    let src = CGEventSource(stateID: .hidSystemState)
+    func flagsEvent(_ down: Bool) { let e = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: down)!; e.flags = down ? .maskCommand : []; e.post(tap: .cghidEventTap) }
+    flagsEvent(true); usleep(80_000)
+    for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: 48, keyDown: down)!; e.flags = .maskCommand; e.post(tap: .cghidEventTap); usleep(40_000) }
+    usleep(600_000)
+    let shown = !dockWindows().subtracting(before).isEmpty   // the switcher is a new Dock window
+    print(shown ? "shown" : "not shown")
+    flagsEvent(false)
 case "calc":   // the Calculator's display text
     let texts = app("Calculator").map(all)?.filter { (attr($0, kAXRoleAttribute) as? String) == kAXStaticTextRole }
         .compactMap { attr($0, kAXValueAttribute) as? String } ?? []

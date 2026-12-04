@@ -196,7 +196,9 @@ final class InputTap {
             }
             return pass(e)
         }
-        if Focus.focusedPID() != targetPID { SkyLight.setFront(pid: targetPID, windowID: targetWindow) }
+        if Focus.focusedPID() != targetPID {
+            SkyLight.setFront(pid: targetPID, windowID: targetWindow)
+        }
         DispatchQueue.main.async(execute: onPress)
         if lock.withLock({ $0.layout.closeButton }).insetBy(dx: -2, dy: -2).contains(hit.point) {
             // The close button: pressed through Accessibility. (Clicked, it doesn't respond: the
@@ -317,10 +319,62 @@ final class InputTap {
 
     /// While the app has the keyboard: ctrl+q closes the pane, ctrl+esc gives the keyboard to
     /// Rex, and minimize (cmd+M), hide (cmd+H) and full screen (ctrl+cmd+F) do nothing: the
-    /// pane is the window.
+    /// pane is the window. (The app switcher, cmd+tab, is handled before any event tap: see
+    /// Session.updateAppSwitcher.)
+    /// A key chord: modifiers and the character or key name, as Rex's keymap writes it.
+    struct Chord: Hashable { let flags: UInt64; let key: String }
+    /// Chords Rex's shortcuts start with (its leader key, the command palette): pressed while
+    /// the app has the keyboard, they go to Rex instead.
+    var rexChords: Set<Chord> = []
+    /// Marks the key events we replay to Rex, so the tap lets them through.
+    private static let replayMark: Int64 = 0x7465_6170
+
+    static func chord(_ s: String) -> Chord? {
+        var flags: CGEventFlags = []
+        var key = ""
+        for part in s.lowercased().split(separator: "+", omittingEmptySubsequences: false).map(String.init) {
+            switch part {
+            case "cmd", "command", "super": flags.insert(.maskCommand)
+            case "ctrl", "control": flags.insert(.maskControl)
+            case "alt", "opt", "option": flags.insert(.maskAlternate)
+            case "shift": flags.insert(.maskShift)
+            case "": key = "+"
+            default: key = part
+            }
+        }
+        // Rex's shortcuts that matter here always have a modifier; bare keys are typing.
+        guard !key.isEmpty, !flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty else { return nil }
+        return Chord(flags: flags.rawValue, key: key)
+    }
+
+    private static let keyNames: [Int64: String] = [
+        36: "enter", 48: "tab", 49: "space", 51: "backspace", 53: "esc", 123: "left", 124: "right", 125: "down", 126: "up",
+    ]
+
     private func key(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        if event.getIntegerValueField(.eventSourceUserData) == Self.replayMark { return pass(event) }
         let flags = event.flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift])
         let key = event.getIntegerValueField(.keyboardEventKeycode)
+        if !rexChords.isEmpty, Focus.focusedPID() == targetPID {
+            var length = 0
+            var chars = [UniChar](repeating: 0, count: 4)
+            event.keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
+            let name = Self.keyNames[key] ?? String(utf16CodeUnits: chars, count: length).lowercased()
+            if rexChords.contains(Chord(flags: flags.rawValue, key: name)) {
+                // Rex's shortcut: the keyboard goes back to Rex, then the key is pressed again there.
+                let replay = event.copy()
+                replay?.setIntegerValueField(.eventSourceUserData, value: Self.replayMark)
+                DispatchQueue.main.async(execute: onRelease)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    replay?.post(tap: .cghidEventTap)
+                    if let up = replay?.copy() {
+                        up.type = .keyUp
+                        up.post(tap: .cghidEventTap)
+                    }
+                }
+                return nil
+            }
+        }
         let action: (() -> Void)?
         switch (flags, key) {
         case (.maskControl, 12): action = onClose                     // ctrl+q

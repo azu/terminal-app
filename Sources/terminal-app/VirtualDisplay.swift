@@ -103,7 +103,8 @@ final class VirtualDisplay {
     }
 
     static func make(name: String, size: CGSize, scale: Int) async -> (VirtualDisplay, SCDisplay, SCShareableContent)? {
-        guard let vd = VirtualDisplay(name: name, size: size, scale: scale) else { return nil }
+        // macOS now and then refuses a new display's mode: one more try with a fresh display.
+        guard let vd = VirtualDisplay(name: name, size: size, scale: scale) ?? VirtualDisplay(name: name, size: size, scale: scale) else { return nil }
         for _ in 0..<60 {
             if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
                let d = content.displays.first(where: { $0.displayID == vd.id }) { return (vd, d, content) }

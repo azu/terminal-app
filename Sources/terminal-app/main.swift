@@ -1,5 +1,6 @@
 import CGVirtualDisplayPrivate
 import AppKit
+import CoreImage
 import ApplicationServices
 import Foundation
 import ScreenCaptureKit
@@ -32,7 +33,6 @@ struct Options {
     var list = false
     var keepRunning = false   // don't quit an app this pane launched
     var window: String?       // pick the window whose title contains this
-    var file: URL?            // a document to open with the app, in the pane
 }
 
 func parseOptions() -> Options {
@@ -55,17 +55,13 @@ func parseOptions() -> Options {
         default: rest.append(a)
         }
     }
-    // `open TextEdit notes.txt`: a last argument that's an existing file is a document.
-    if rest.count >= 2, FileManager.default.fileExists(atPath: rest.last!) {
-        o.file = URL(fileURLWithPath: rest.removeLast()).standardizedFileURL
-    }
     if !rest.isEmpty { o.app = rest.joined(separator: " ") }
     return o
 }
 
 func usage(_ code: Int32) -> Never {
     let text = """
-    usage: terminal-app [open] [options] <app name | bundle id | path.app> [file]
+    usage: terminal-app [open] [options] <app name | bundle id | path.app>
 
     Runs a macOS app inside this terminal pane. The pane gets its own private
     (virtual) display sized to the pane; the app's window moves there, is drawn
@@ -73,7 +69,12 @@ func usage(_ code: Int32) -> Never {
 
       --list, -l       list apps with windows
       --window TITLE   show the app's window whose title contains TITLE
-      file             open this document with the app, in the pane
+    terminal-app rex install     add "Open App in a Pane" to Rex's command palette
+    terminal-app skill setup     teach agents (Claude Code, Codex…) to use terminal-app
+
+    For agents and scripts, on the app in a running pane:
+    \(Agent.usage)
+    terminal-app rex uninstall   remove them
       --fps N          frame rate cap (default 60)
       --keep-running   don't quit an app this pane launched when the pane closes
 
@@ -112,6 +113,8 @@ final class Session {
     private var lastOddFrame: CGRect?
     private var goneTicks = 0
     private var lastRelayout = Date.distantPast
+    /// When the pane last gave the app the keyboard.
+    private var activatedAt = Date.distantPast
     /// Capture configuration waiting to be applied (only the newest one matters).
     private var pendingConfig: SCStreamConfiguration?
     private var configInFlight = false
@@ -163,6 +166,8 @@ final class Session {
         // Alternate screen, no cursor, mouse reports with pixel positions (any motion), focus reports.
         tty.write("\u{1b}[?1049h\u{1b}[?25l\u{1b}[2J\u{1b}[?1003h\u{1b}[?1006h\u{1b}[?1016h\u{1b}[?1004h")
         installSignals()
+        SkyLight.setAppSwitcher(enabled: true)   // in case a pane that crashed left it off
+        atexit { SkyLight.setAppSwitcher(enabled: true) }
         guard probeSharedMemory() else {
             throw AppError("this terminal doesn't take kitty graphics through shared memory (t=s); run it in Rex, Ghostty or kitty")
         }
@@ -208,6 +213,8 @@ final class Session {
             if relayoutDeferred || tty.size() != size { relayout() }
         }
         _ = windowsBefore
+        Agent.register(.init(pid: getpid(), appPID: target.pid, app: appName, windowID: target.windowID,
+                             block: ProcessInfo.processInfo.environment["REX_BLOCK"]))
         startInput()
         startWatchdog()
 
@@ -215,13 +222,23 @@ final class Session {
                            onClose: { [weak self] in self?.shutdown(message: nil) },
                            onRelease: { [weak self] in
                                self?.released = true
+                               self?.updateAppSwitcher(force: true)
                                Focus.activateRex()
                            },
                            onPress: { [weak self] in
                                self?.pressAt = Date()
                                self?.released = false
+                               self?.updateAppSwitcher(force: false)   // the app has the keyboard now
+                               self?.activatedAt = Date()
                            })
         tap.setLayout(layoutForTap())
+        // Rex's own shortcuts (its leader key, the command palette) keep working while the app
+        // has the keyboard.
+        DispatchQueue.global().async { [weak tap] in
+            let chords = Self.rexShortcutChords()
+            DispatchQueue.main.async { tap?.rexChords = chords }
+            if debugInput { log("Rex shortcuts that go to Rex: \(chords.map { "\($0.flags):\($0.key)" })") }
+        }
         tap.onCloseButton = { [weak self] in
             self?.closedFromPane = true
             self?.target.close()
@@ -235,6 +252,25 @@ final class Session {
     }
 
     // MARK: Focus
+
+    /// The first chord of each of Rex's key bindings (`rex keymap`), plus the command palette.
+    private static func rexShortcutChords() -> Set<InputTap.Chord> {
+        var chords: Set<InputTap.Chord> = InputTap.chord("cmd+shift+p").map { [$0] } ?? []
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = ["rex", "keymap", "--json"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return chords }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let bindings = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["bindings"] as? [[String: Any]] ?? []
+        for b in bindings where b["mode"] == nil {
+            if let first = (b["keys"] as? [String])?.first, let c = InputTap.chord(first) { chords.insert(c) }
+        }
+        return chords
+    }
 
     /// Called on focus-in. Rex can send a focus-in right before a focus-out when the user
     /// clicks another pane, so wait a moment before taking focus.
@@ -252,7 +288,12 @@ final class Session {
             if debugInput { log("focus-in ignored: Rex isn't the active app") }
             return
         }
-        DispatchQueue.main.async { if !self.shuttingDown { SkyLight.setFront(pid: self.target.pid, windowID: self.target.windowID) } }
+        DispatchQueue.main.async {
+            guard !self.shuttingDown else { return }
+            self.activatedAt = Date()
+            SkyLight.setFront(pid: self.target.pid, windowID: self.target.windowID)
+            self.updateAppSwitcher(force: false)
+        }
     }
 
     /// Asks the terminal whether it takes kitty images through shared memory (t=s).
@@ -462,7 +503,17 @@ final class Session {
                 if debugInput { log("pane focus \(on)") }
                 guard on else {
                     released = false
-                    DispatchQueue.main.async { self.pendingFocus?.cancel(); self.pendingFocus = nil }
+                    DispatchQueue.main.async {
+                        self.pendingFocus?.cancel(); self.pendingFocus = nil
+                        // Rex moved to another pane (`rex focus`, the command center): the keyboard
+                        // goes with it, not to the app in this one. But activating the app makes
+                        // Rex's window lose focus, and Rex reports that as focus-out too: those
+                        // (right after we activated the app) are ours, not a move.
+                        if Focus.focusedPID() == self.target.pid, Date().timeIntervalSince(self.activatedAt) > 0.5 {
+                            self.updateAppSwitcher(force: true)
+                            Focus.activateRex()
+                        }
+                    }
                     continue
                 }
                 if !released { DispatchQueue.main.async { self.scheduleActivation() } }
@@ -489,6 +540,12 @@ final class Session {
             s.resume()
             sources.append(s)
         }
+        // `terminal-app screenshot`: the current frame, cropped to the window, as a PNG.
+        signal(SIGUSR1, SIG_IGN)
+        let shot = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        shot.setEventHandler { [unowned self] in self.writeScreenshot() }
+        shot.resume()
+        sources.append(shot)
         signal(SIGWINCH, SIG_IGN)
         let w = DispatchSource.makeSignalSource(signal: SIGWINCH, queue: .main)
         w.setEventHandler { [unowned self] in
@@ -507,6 +564,26 @@ final class Session {
 
     /// Follows a pane being resized at the display's frame rate: right away, then at most
     /// once per frame, always ending on the latest size.
+    private func writeScreenshot() {
+        let req = Agent.screenshotRequest(getpid())
+        guard let path = try? String(contentsOf: req, encoding: .utf8) else { return }
+        // The window's part of the picture, in the frame's pixels.
+        let content = contentRect, win = expectedFrame
+        pump.queue.async {
+            defer { try? FileManager.default.removeItem(at: req) }
+            guard let pb = self.pump.last else { return }
+            let image = CIImage(cvPixelBuffer: pb)
+            let k = image.extent.width / max(content.width, 1)
+            var r = CGRect(x: (win.minX - content.minX) * k, y: 0, width: win.width * k, height: win.height * k)
+            r.origin.y = image.extent.height - (win.minY - content.minY) * k - r.height   // Core Image's y is up
+            r = r.intersection(image.extent)
+            guard !r.isEmpty, let cg = CIContext().createCGImage(image, from: r),
+                  let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil) else { return }
+            CGImageDestinationAddImage(dest, cg, nil)
+            CGImageDestinationFinalize(dest)
+        }
+    }
+
     private func scheduleRelayout() {
         guard !relayoutPending else { return }
         let wait = max(0, lastRelayout.addingTimeInterval(1.0 / 60).timeIntervalSinceNow)
@@ -516,6 +593,18 @@ final class Session {
             self.lastRelayout = Date()
             self.relayout()
         }
+    }
+
+    /// No app switcher (cmd+tab) while the pane's app has the keyboard: only that app runs
+    /// in the pane. The switcher is a system hot key, handled before any event tap, so it's
+    /// turned off and back on as the keyboard comes and goes.
+    private var switcherOff = false
+    /// `force`: the switcher's state to set now (else: off while the app has the keyboard).
+    private func updateAppSwitcher(force enabled: Bool? = nil) {
+        let off = enabled.map { !$0 } ?? (Focus.focusedPID() == target.pid)
+        guard off != switcherOff else { return }
+        switcherOff = off
+        SkyLight.setAppSwitcher(enabled: !off)
     }
 
     private func startWatchdog() {
@@ -529,6 +618,8 @@ final class Session {
                 log("window \(target.windowID) closed: showing window \(next.windowID)")
                 next.openedForPane = true
                 target = next
+                Agent.register(.init(pid: getpid(), appPID: next.pid, app: appName, windowID: next.windowID,
+                                     block: ProcessInfo.processInfo.environment["REX_BLOCK"]))
                 goneTicks = 0
                 inputTap?.setTargetWindow(next.windowID)
                 relayout()
@@ -545,6 +636,7 @@ final class Session {
                 log(String(format: "stats in=%d drawn=%d bytes=%d render=%.2fms/frame", framesIn, renderer.framesDrawn, renderer.bytesSent,
                            renderer.renderTime * 1000 / Double(max(renderer.framesSeen, 1))))
             }
+            updateAppSwitcher()
             guard captureReady, !swapping else { return }
             // The pane is the window: it isn't hidden, minimized, full screen, moved or resized.
             switch state {
@@ -580,6 +672,8 @@ final class Session {
     func shutdown(message: String?) {
         guard !shuttingDown else { return }
         shuttingDown = true
+        updateAppSwitcher(force: true)
+        Agent.unregister()
         let focused = Focus.focusedPID()
         // The user was in the pane (or Rex): the keyboard goes back to Rex. (An app whose last
         // window just closed can report no focused app at all.)
@@ -629,6 +723,35 @@ if CommandLine.arguments.count == 6, CommandLine.arguments[1] == "--configure-di
     exit(a.count == 4 && VirtualDisplay.configure(CGDirectDisplayID(a[0]), width: a[1], height: a[2], scale: a[3]) ? 0 : 1)
 }
 
+// `terminal-app rex install|uninstall`, `terminal-app --list-apps` (for the Rex plugin's picker).
+if CommandLine.arguments.count >= 2 {
+    let a = Array(CommandLine.arguments.dropFirst())
+    do {
+        switch a {
+        case ["rex", "install"]: try RexPlugin.install(); exit(0)
+        case ["rex", "uninstall"]: try RexPlugin.uninstall(); exit(0)
+        case ["--list-apps"]: RexPlugin.listApps(); exit(0)
+        case ["skill", "setup"]: try Skill.setup(); exit(0)
+        case ["skill", "remove"]: Skill.remove(); exit(0)
+        case ["skill", "status"]: Skill.status(); exit(0)
+        case ["skill", "show"]: print(Skill.guide); exit(0)
+        default: break
+        }
+    } catch {
+        FileHandle.standardError.write(Data("terminal-app: \(error.localizedDescription)\n".utf8)); exit(1)
+    }
+}
+
+// Agent commands (ls, screenshot, ui, press, tap, type, key, scroll): see Agent.swift.
+if CommandLine.arguments.count >= 2 {
+    let args = Array(CommandLine.arguments.dropFirst())
+    let done = DispatchSemaphore(value: 0)
+    var code: Int32? = nil
+    Task.detached { code = await Agent.run(args); done.signal() }
+    done.wait()
+    if let code { exit(code) }
+}
+
 let options = parseOptions()
 var session: Session?
 
@@ -651,22 +774,9 @@ Task {
                               height: max(CGFloat(tsize.height / scale), rex.height) + 40)
         let displayTask = Task.detached { await VirtualDisplay.make(name: "Rex pane · \(name)", size: paneSize, scale: scale) }
         let (app, launched) = try await resolveApp(name, launchHidden: true)
-        // A document: opened with the app in the background; the pane shows its window.
-        var windowTitle = options.window
-        var windowsBefore: Set<CGWindowID> = []
-        if let doc = options.file, let appURL = app.bundleURL {
-            windowsBefore = Set(WindowTarget.windowIDs(pid: app.processIdentifier))
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            p.arguments = ["-g", "-a", appURL.path, doc.path]
-            try p.run()
-            p.waitUntilExit()
-            if windowTitle == nil { windowTitle = doc.deletingPathExtension().lastPathComponent }
-        }
         let target: WindowTarget, display: (VirtualDisplay, SCDisplay, SCShareableContent)
         do {
-            target = try await WindowTarget.find(pid: app.processIdentifier, title: windowTitle)
-            if options.file != nil, !windowsBefore.contains(target.windowID) { target.openedForPane = true }
+            target = try await WindowTarget.find(pid: app.processIdentifier, title: options.window)
             guard let d = await displayTask.value else { throw AppError("couldn't create the pane's display") }
             display = d
         } catch {

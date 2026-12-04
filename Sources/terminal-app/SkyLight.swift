@@ -52,6 +52,19 @@ enum SkyLight {
         return fn(pid, &psn) == noErr ? psn : nil
     }
 
+    private typealias SetSymbolicHotKeyEnabled = @convention(c) (Int32, Bool) -> CGError
+
+    private static let setSymbolicHotKeyEnabled: SetSymbolicHotKeyEnabled? = {
+        guard let handle, let sym = dlsym(handle, "SLSSetSymbolicHotKeyEnabled") else { return nil }
+        return unsafeBitCast(sym, to: SetSymbolicHotKeyEnabled.self)
+    }()
+
+    /// Turns the system's app switcher (cmd+tab, cmd+shift+tab: symbolic hot keys 1 and 2) on
+    /// or off for the whole login session. Whoever turns it off must turn it back on.
+    static func setAppSwitcher(enabled: Bool) {
+        for key: Int32 in [1, 2] { _ = setSymbolicHotKeyEnabled?(key, enabled) }
+    }
+
     /// Makes `windowID` the key window inside its own process without activating
     /// the app or raising the window (the same event records yabai sends).
     @discardableResult
