@@ -46,16 +46,17 @@ case "scroll": // scroll X Y DY N
         let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(num(3)), wheel2: 0, wheel3: 0)!
         e.location = p; e.post(tap: .cghidEventTap); usleep(16_000)
     }
-case "key":    // key CODE [cmd] [shift] [ctrl] [alt]: press and release a key
+case "key":    // key CODE [cmd] [shift] [ctrl] [alt]: press and release a key, with real modifier presses
+    let mods: [(String, CGKeyCode, CGEventFlags)] = [("cmd", 55, .maskCommand), ("shift", 56, .maskShift), ("ctrl", 59, .maskControl), ("alt", 58, .maskAlternate)]
+    let held = mods.filter { args.dropFirst(2).contains($0.0) }
     var flags = CGEventFlags()
-    for m in args.dropFirst(2) {
-        switch m { case "cmd": flags.insert(.maskCommand); case "shift": flags.insert(.maskShift)
-        case "ctrl": flags.insert(.maskControl); case "alt": flags.insert(.maskAlternate); default: break }
-    }
+    func flagsEvent(_ code: CGKeyCode, _ down: Bool) { let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!; e.type = .flagsChanged; e.flags = flags; e.post(tap: .cghidEventTap); usleep(15_000) }
+    for m in held { flags.insert(m.2); flagsEvent(m.1, true) }
     for down in [true, false] {
         let e = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(num(1)), keyDown: down)!
         e.flags = flags; e.post(tap: .cghidEventTap); usleep(30_000)
     }
+    for m in held.reversed() { flags.remove(m.2); flagsEvent(m.1, false) }
 case "switcher": // hold cmd, press tab: prints "shown" if the app switcher appears
     func dockWindows() -> Set<Int> {
         Set((CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
@@ -63,13 +64,17 @@ case "switcher": // hold cmd, press tab: prints "shown" if the app switcher appe
     }
     let before = dockWindows()
     let src = CGEventSource(stateID: .hidSystemState)
-    func flagsEvent(_ down: Bool) { let e = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: down)!; e.flags = down ? .maskCommand : []; e.post(tap: .cghidEventTap) }
-    flagsEvent(true); usleep(80_000)
+    func cmd(_ down: Bool) { let e = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: down)!; e.type = .flagsChanged; e.flags = down ? .maskCommand : []; e.post(tap: .cghidEventTap) }
+    cmd(true); usleep(80_000)
     for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: 48, keyDown: down)!; e.flags = .maskCommand; e.post(tap: .cghidEventTap); usleep(40_000) }
     usleep(600_000)
-    let shown = !dockWindows().subtracting(before).isEmpty   // the switcher is a new Dock window
-    print(shown ? "shown" : "not shown")
-    flagsEvent(false)
+    print(dockWindows().subtracting(before).isEmpty ? "not shown" : "shown")
+    cmd(false)
+case "caret":  // caret TITLE: the selection (location length) in TextEdit's window titled TITLE
+    for e in window("TextEdit", args[1]).map(all) ?? [] where (attr(e, kAXRoleAttribute) as? String) == kAXTextAreaRole {
+        var r = CFRange(); if let v = attr(e, kAXSelectedTextRangeAttribute) { AXValueGetValue(v as! AXValue, .cfRange, &r) }
+        print(r.location, r.length); break
+    }
 case "calc":   // the Calculator's display text
     let texts = app("Calculator").map(all)?.filter { (attr($0, kAXRoleAttribute) as? String) == kAXStaticTextRole }
         .compactMap { attr($0, kAXValueAttribute) as? String } ?? []

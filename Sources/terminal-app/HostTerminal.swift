@@ -63,10 +63,10 @@ enum HostTerminal {
         return matchesOwner(name)
     }
 
+    /// The terminal's front-most on-screen window: the one the command was just typed into.
+    /// (Rex can have several windows; one on another Space or minimized isn't the pane's.)
     static func window() -> HostWindow? {
-        let infos = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        var best: HostWindow?
+        let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
 
         for info in infos {
             guard let owner = info[kCGWindowOwnerName as String] as? String,
@@ -79,13 +79,34 @@ enum HostTerminal {
                   rect.width > 200, rect.height > 200 else { continue }
 
             let kind: Kind = owner == "Rex" ? .rex : (owner == "Ghostty" ? .ghostty : (owner.lowercased() == "kitty" ? .kitty : detectedKind))
-            let candidate = HostWindow(kind: kind, owner: owner, pid: pid, id: wid, frame: rect)
-            if pid == front { return candidate }
-            if best == nil || rect.width * rect.height > best!.frame.width * best!.frame.height {
-                best = candidate
-            }
+            return HostWindow(kind: kind, owner: owner, pid: pid, id: wid, frame: rect)   // front to back
         }
-        return best
+        return nil
+    }
+
+    /// Whether Rex has this pane (REX_BLOCK) focused right now; nil outside Rex or if it can't tell.
+    /// A pane started with `rex split --focus=false` doesn't have the keyboard until it's focused.
+    static func rexPaneFocused() -> Bool? {
+        guard detectedKind == .rex, let block = ProcessInfo.processInfo.environment["REX_BLOCK"] else { return nil }
+        let p = Process()
+        let bundled = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+        if FileManager.default.isExecutableFile(atPath: bundled) {
+            p.executableURL = URL(fileURLWithPath: bundled)
+            p.arguments = ["window", "ls", "--json"]
+        } else {
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            p.arguments = ["rex", "window", "ls", "--json"]
+        }
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let windows = root["windows"] as? [[String: Any]] else { return nil }
+        let active = root["active_window_id"] as? String
+        return windows.contains { ($0["window_id"] as? String) == active && ($0["focused_block_id"] as? String) == block }
     }
 
     static func displayID(forWindow windowID: CGWindowID = 0) -> CGDirectDisplayID {

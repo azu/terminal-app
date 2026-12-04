@@ -115,6 +115,12 @@ start open --window test-doc.txt TextEdit && ok "starts" || bad "starts"
 calibrate
 "$KIT" drag $(at 8 37) 80; sleep 0.3
 check "drag selects" "$("$KIT" selected test-doc.txt | cut -c 1-5)" "ALPHA"
+"$KIT" click $(at 60 37); sleep 0.4                  # a click in the text moves the cursor...
+read -r C0 _ <<< "$("$KIT" caret test-doc.txt)"
+[ "${C0:-0}" -gt 0 ] && ok "click places the cursor" || bad "click places the cursor (at ${C0:-?})"
+"$KIT" key 6 shift; sleep 0.4                          # ...and typing goes there (Z)
+"$KIT" selected test-doc.txt >/dev/null
+osascript -e 'tell application "TextEdit" to get paragraph 1 of (first document whose name is "test-doc.txt")' | grep -q Z && ok "typing goes to the cursor" || bad "typing goes to the cursor"
 F0=$("$KIT" frame test-doc.txt)
 "$KIT" drag $(at 300 12) 120; sleep 0.8
 check "title bar doesn't move it" "$("$KIT" frame test-doc.txt)" "$F0"

@@ -184,14 +184,9 @@ final class Session: @unchecked Sendable {
             }
         )
         tap.setLayout(layoutForTap())
-        let paneSz = contentRect.size
+        if let focused = HostTerminal.rexPaneFocused() { tap.setPaneFocused(focused) }
         DispatchQueue.global().async { [weak tap] in
-            guard let tap else { return }
-            let chords = Self.hostShortcutChords()
-            tap.setHostChords(chords)
-            if let hostWin, let seed = Self.estimateInitialOffset(hostFrame: hostWin.frame, paneSize: paneSz) {
-                tap.seedOffset(seed, hostPID: hostWin.pid, hostWindow: hostWin.id)
-            }
+            tap?.setHostChords(Self.hostShortcutChords())
         }
         tap.onCloseButton = { [weak self] in
             self?.closedFromPane = true
@@ -330,95 +325,6 @@ final class Session: @unchecked Sendable {
         return chords
     }
 
-    /// Zero-click initial pane-offset estimate so hover & clicks work immediately on launch
-    /// (refined to exact 1pt on the first mouse move or click).
-    private static func estimateInitialOffset(hostFrame: CGRect, paneSize: CGSize) -> CGPoint? {
-        guard hostFrame.width > 100, hostFrame.height > 100, paneSize.width > 0, paneSize.height > 0 else { return nil }
-        if HostTerminal.detectedKind == .rex, let blockID = ProcessInfo.processInfo.environment["REX_BLOCK"] {
-            if let rect = rexLayoutRect(forBlock: blockID) {
-                // Anchor to right/bottom chrome edges when flush (immune to Rex sidebar width!),
-                // otherwise scale linearly inside the content area.
-                let padRight: CGFloat = 12
-                let padBottom: CGFloat = 12
-                let titleBar: CGFloat = 44
-                let offX: CGFloat
-                if rect.maxX >= 0.99 {
-                    offX = max(0, (hostFrame.width - paneSize.width - padRight).rounded())
-                } else {
-                    offX = max(0, (rect.minX * hostFrame.width + 12).rounded())
-                }
-                let offY: CGFloat
-                if rect.maxY >= 0.99 {
-                    offY = max(titleBar, (hostFrame.height - paneSize.height - padBottom).rounded())
-                } else {
-                    offY = max(titleBar, (titleBar + rect.minY * max(0, hostFrame.height - titleBar)).rounded())
-                }
-                return CGPoint(x: offX, y: offY)
-            }
-        }
-        // Full-window single pane (Ghostty / kitty / single-pane Rex)
-        if abs(hostFrame.width - paneSize.width) <= 32, abs(hostFrame.height - paneSize.height) <= 80 {
-            return CGPoint(
-                x: max(0, ((hostFrame.width - paneSize.width) / 2).rounded()),
-                y: max(0, (hostFrame.height - paneSize.height - 6).rounded())
-            )
-        }
-        return nil
-    }
-
-    private static func rexLayoutRect(forBlock blockID: String) -> CGRect? {
-        let bundledRex = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
-        func runRex(_ args: [String]) -> Data? {
-            let p = Process()
-            if FileManager.default.isExecutableFile(atPath: bundledRex) {
-                p.executableURL = URL(fileURLWithPath: bundledRex)
-                p.arguments = args
-            } else {
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                p.arguments = ["rex"] + args
-            }
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            return p.terminationStatus == 0 ? data : nil
-        }
-
-        func findRect(in node: Any) -> CGRect? {
-            guard let dict = node as? [String: Any] else { return nil }
-            if let bid = dict["block_id"] as? String, bid == blockID,
-               let arr = dict["rect"] as? [Double], arr.count == 4 {
-                return CGRect(x: arr[0], y: arr[1], width: arr[2], height: arr[3])
-            }
-            for key in ["children", "panes", "nodes"] {
-                if let list = dict[key] as? [Any] {
-                    for child in list {
-                        if let r = findRect(in: child) { return r }
-                    }
-                }
-            }
-            for key in ["split", "before", "after", "first", "second", "left", "right", "top", "bottom", "layout"] {
-                if let sub = dict[key], let r = findRect(in: sub) { return r }
-            }
-            return nil
-        }
-
-        guard let listData = runRex(["window", "ls", "--json"]),
-              let root = try? JSONSerialization.jsonObject(with: listData) as? [String: Any],
-              let windows = root["windows"] as? [[String: Any]] else { return nil }
-        for win in windows {
-            guard let layers = win["layers"] as? [[String: Any]] else { continue }
-            for layer in layers {
-                if let layout = layer["layout"], let r = findRect(in: layout) {
-                    return r
-                }
-            }
-        }
-        return nil
-    }
-
     // MARK: - Layout & Capture Config
 
     private func paneSize() -> CGSize {
@@ -504,7 +410,8 @@ final class Session: @unchecked Sendable {
             content: cap,
             paneSize: drawSz,
             window: expectedFrame,
-            closeButton: close.isNull ? close : close.offsetBy(dx: expectedFrame.minX - f.minX, dy: expectedFrame.minY - f.minY)
+            closeButton: close.isNull ? close : close.offsetBy(dx: expectedFrame.minX - f.minX, dy: expectedFrame.minY - f.minY),
+            titleBand: target.titleBandHeight()
         )
     }
 
@@ -662,7 +569,9 @@ final class Session: @unchecked Sendable {
                 DispatchQueue.main.async { self.shutdown(message: nil) }
                 return
             case let .focus(on):
-                // Pure local focus toggle — NEVER calls _SLPSSetFrontProcessWithOptions or moves Stage Manager!
+                // The terminal moved focus to or from this pane: the keyboard follows (the app is
+                // never activated, so this is all it takes).
+                if debugInput { log("pane focus \(on)") }
                 inputTap?.setPaneFocused(on)
             case let .mouse(cb, x, y, pressed):
                 guard let tap = inputTap, x >= 0, y >= 0, cb & 64 == 0,

@@ -144,10 +144,26 @@ enum SkyLight {
         }
     }
 
+    /// Tells the app (locally) that it's the active app, without changing the real active app.
+    /// AppKit's belief fades as the system sends it other notifications, and then it treats a
+    /// click as a click into a background window and drops it: so this goes before every press.
+    static func markActive(pid: pid_t, windowID: CGWindowID) {
+        guard let act = NSEvent.otherEvent(
+            with: .appKitDefined, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: Int(windowID),
+            context: nil, subtype: 1, data1: 0, data2: 0  // NSApplicationActivatedEventType
+        )?.cgEvent else { return }
+        postRaw(act, toPid: pid)
+    }
+
     /// Posts a CGEvent directly to `pid` targeted at `windowID` with optional window-local CG coordinates.
     static func postEvent(_ event: CGEvent, toPid pid: pid_t, windowID: CGWindowID? = nil, windowLocation: CGPoint? = nil) {
         if let windowID, windowID != 0 {
             event.setIntegerValueField(windowIDField, value: Int64(windowID))
+            // A copy of a real event still names the terminal's window as the one under the
+            // pointer; the app would treat the click as meant for another window.
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
         }
         if let windowLocation {
             setWindowLocationFn?(event, windowLocation)

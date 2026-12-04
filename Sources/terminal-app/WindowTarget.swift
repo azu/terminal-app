@@ -139,6 +139,7 @@ final class WindowTarget {
         guard !settingOwnPosition, let expected = expectedOriginProvider?() else { return }
         let cur = frame(fresh: true).origin
         if abs(cur.x - expected.x) > 1 || abs(cur.y - expected.y) > 1 {
+            if debugInput { log("window moved to \(cur): putting it back at \(expected)") }
             setPosition(expected)
         }
     }

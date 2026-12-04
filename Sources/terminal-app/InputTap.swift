@@ -22,6 +22,8 @@ final class InputTap: @unchecked Sendable {
         var paneSize = CGSize.zero
         var window = CGRect.zero
         var closeButton = CGRect.null
+        /// Height of the window's title bar and toolbar (from its close button and toolbar).
+        var titleBand: CGFloat = 28
     }
 
     struct Chord: Hashable { let flags: UInt64; let key: String }
@@ -45,6 +47,8 @@ final class InputTap: @unchecked Sendable {
     private struct Gesture {
         let button: Int64
         let hostOrigin: CGPoint
+        /// The press also went to the host (to focus the pane), so its release does too.
+        let hostSawPress: Bool
     }
 
     /// Where a gesture's events go (delivery queue).
@@ -53,6 +57,10 @@ final class InputTap: @unchecked Sendable {
         let window: CGWindowID
         let windowOrigin: CGPoint
         let dropped: Bool
+        /// A text element under the press (see `placeCaret`), and where.
+        var text: AXUIElement? = nil
+        var point = CGPoint.zero
+        var dragged = false
     }
 
     private struct RemotePanelCache {
@@ -88,7 +96,10 @@ final class InputTap: @unchecked Sendable {
     private var remotePanelCache: RemotePanelCache?
     private var scrollTarget: (at: TimeInterval, pid: pid_t, wid: CGWindowID, origin: CGPoint)?
     private var keyTargetCheckedAt: TimeInterval = 0
+    private var lastKeyAt: TimeInterval = 0
     private let pendingHover = OSAllocatedUnfairLock<CGPoint?>(initialState: nil)
+    /// When a left press was let through because the pane's place wasn't known.
+    private let missedPress = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
 
     // Input queue only (calibration).
     private var lastSampleOffset: CGPoint?
@@ -142,18 +153,6 @@ final class InputTap: @unchecked Sendable {
             return focused && !prev
         }
         if changed { broadcastFocusClaim() }
-    }
-
-    /// An initial pane-offset estimate (e.g. from Rex's layout) before any mouse report arrives.
-    func seedOffset(_ off: CGPoint, hostPID: pid_t, hostWindow: CGWindowID) {
-        state.withLock { s in
-            guard s.offset == nil else { return }
-            if hostPID != 0 { s.hostPID = hostPID }
-            if hostWindow != 0 { s.hostWindow = hostWindow }
-            s.offset = off
-        }
-        refreshGeometry()
-        if debugInput { log("seeded initial pane offset \(off) in window \(hostWindow)") }
     }
 
     func invalidate() {
@@ -251,9 +250,15 @@ final class InputTap: @unchecked Sendable {
         guard let top = SkyLight.findWindow(at: cursor),
               top.pid == state.withLock({ $0.hostPID }) || HostTerminal.matchesPID(top.pid) else { return }
         let off = CGPoint(x: (top.windowPoint.x - p.x).rounded(), y: (top.windowPoint.y - p.y).rounded())
-        let hostFrameNow = CGRect(origin: CGPoint(x: cursor.x - top.windowPoint.x, y: cursor.y - top.windowPoint.y),
-                                  size: state.withLock { $0.hostFrame.isNull ? .zero : $0.hostFrame.size })
+        let hostFrameNow = SkyLight.windowBounds(top.windowID) ?? .null
         let already = state.withLock { $0.offset }
+        // A press the tap had to let through (it didn't know where the pane was yet): Rex got it
+        // and reported it, so it's replayed into the app once the pane's place is known.
+        let replay = exact && missedPress.withLock { m -> Bool in
+            defer { m = nil }
+            return m.map { ProcessInfo.processInfo.systemUptime - $0 < 1 } ?? false
+        }
+        defer { if replay { replayClick(panePoint: p) } }
         if let already {
             let tol: CGFloat = exact ? 2 : 4
             if abs(already.x - off.x) <= tol, abs(already.y - off.y) <= tol {
@@ -271,7 +276,7 @@ final class InputTap: @unchecked Sendable {
         let wasNil = state.withLock { s -> Bool in
             let was = s.offset == nil
             s.hostPID = top.pid
-            if s.hostWindow != top.windowID { s.hostFrame = hostFrameNow.size == .zero ? .null : hostFrameNow }
+            if !hostFrameNow.isNull { s.hostFrame = hostFrameNow }
             s.hostWindow = top.windowID
             s.offset = off
             return was
@@ -354,19 +359,27 @@ final class InputTap: @unchecked Sendable {
     private func handleMouseButton(_ type: CGEventType, _ e: CGEvent) -> Unmanaged<CGEvent>? {
         let button = e.getIntegerValueField(.mouseEventButtonNumber)
         let isDown = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+        if debugInput, isDown { log("tap press at \(Int(e.location.x)),\(Int(e.location.y)) focused=\(state.withLock { $0.paneFocused })") }
 
         if !isDown {
             guard let g = gesture, g.button == button else { return pass(e) }
             gesture = nil
             forward(e, hostOrigin: g.hostOrigin, ending: true)
-            return nil
+            return g.hostSawPress ? pass(e) : nil
         }
 
         let s = state.withLock { $0 }
         guard let hit = paneHit(e.location, s) else {
-            // Another pane, another app or window: the keyboard goes with the click.
+            // Another pane, another app or window: the keyboard goes with the click. (Or the
+            // pane's place isn't known yet: the terminal reports the press, and it's replayed.)
             state.withLock { $0.paneFocused = false }
-            if debugInput, s.offset != nil, s.hostFrame.contains(e.location) { log("press passed: not on the pane") }
+            if type == .leftMouseDown, s.offset == nil || s.hostFrame.isNull {
+                missedPress.withLock { $0 = ProcessInfo.processInfo.systemUptime }
+            }
+            if debugInput {
+                let covered = s.covering.filter { $0.contains(e.location) }
+                log("press passed at \(e.location): offset \(s.offset.map { "\($0)" } ?? "-") hostWindow \(s.hostWindow) hostFrame \(s.hostFrame) covered by \(covered) pane \(s.layout.paneSize)")
+            }
             return pass(e)
         }
 
@@ -378,7 +391,7 @@ final class InputTap: @unchecked Sendable {
         }
         if !wasFocused { broadcastFocusClaim() }
         DispatchQueue.main.async(execute: onPress)
-        gesture = Gesture(button: button, hostOrigin: hit.hostOrigin)
+        gesture = Gesture(button: button, hostOrigin: hit.hostOrigin, hostSawPress: !wasFocused)
 
         let mapped = mapPanePoint(paneX: hit.pane.x, paneY: hit.pane.y, paneSize: hit.size, content: s.layout.content)
         guard let ev = e.copy() else { return nil }
@@ -395,7 +408,7 @@ final class InputTap: @unchecked Sendable {
             let dest = resolveDestination(hit: top, mapped: mapped, s: st)
             // Title bar and window edges: AppKit would drag the window off the pane with the cursor.
             if isLeftDown, dest.pid == targetPID, dest.wid == st.targetWindow,
-               isDraggableFrame(mapped: mapped, winLoc: dest.winLoc, windowFrame: st.layout.window) {
+               isDraggableFrame(mapped: mapped, winLoc: dest.winLoc, windowFrame: st.layout.window, titleBand: st.layout.titleBand) {
                 delivery = Delivery(dest: 0, window: 0, windowOrigin: .zero, dropped: true)
                 if debugInput { log("swallowed title bar/edge press at \(dest.winLoc)") }
                 return
@@ -407,14 +420,143 @@ final class InputTap: @unchecked Sendable {
                 }
                 SkyLight.silentActivate(pid: dest.pid, windowID: dest.wid)
             }
-            ev.location = mapped
-            SkyLight.postEvent(ev, toPid: dest.pid, windowID: dest.wid, windowLocation: dest.winLoc)
-            delivery = Delivery(dest: dest.pid, window: dest.wid, windowOrigin: CGPoint(x: mapped.x - dest.winLoc.x, y: mapped.y - dest.winLoc.y), dropped: false)
+            SkyLight.markActive(pid: dest.pid, windowID: dest.wid)
+            if let fresh = Self.freshMouse(like: ev, at: mapped) {
+                SkyLight.postEvent(fresh, toPid: dest.pid, windowID: dest.wid, windowLocation: dest.winLoc)
+            }
+            delivery = Delivery(dest: dest.pid, window: dest.wid, windowOrigin: CGPoint(x: mapped.x - dest.winLoc.x, y: mapped.y - dest.winLoc.y), dropped: false,
+                                text: isLeftDown ? textElement(at: mapped, pid: dest.pid) : nil, point: mapped)
             lastKeyTarget = (dest.pid, dest.wid)
             if debugInput { log("click -> pid=\(dest.pid) wid=\(dest.wid) local=\(dest.winLoc)") }
         }
         // A click that moves Rex's focus to this pane also goes to Rex (it highlights the pane).
         return wasFocused ? nil : pass(e)
+    }
+
+    /// A left click at pane point `p`, delivered like one that came through the tap.
+    private func replayClick(panePoint p: CGPoint) {
+        let s = state.withLock { $0 }
+        let size = s.layout.paneSize.width > 0 ? s.layout.paneSize : s.layout.content.size
+        guard size.width > 0 else { return }
+        state.withLock { $0.paneFocused = true; $0.released = false }
+        let mapped = mapPanePoint(paneX: p.x, paneY: p.y, paneSize: size, content: s.layout.content)
+        deliverQueue.async { [self] in
+            let st = state.withLock { $0 }
+            let top = SkyLight.findWindow(at: mapped)
+            if top == nil || top?.windowID == st.targetWindow, st.layout.closeButton.insetBy(dx: -2, dy: -2).contains(mapped) {
+                DispatchQueue.main.async(execute: onCloseButton)
+                return
+            }
+            let dest = resolveDestination(hit: top, mapped: mapped, s: st)
+            if dest.pid == targetPID, dest.wid == st.targetWindow,
+               isDraggableFrame(mapped: mapped, winLoc: dest.winLoc, windowFrame: st.layout.window, titleBand: st.layout.titleBand) { return }
+            if awakeWindows.insert(dest.wid).inserted { SkyLight.silentActivate(pid: dest.pid, windowID: dest.wid) }
+            SkyLight.markActive(pid: dest.pid, windowID: dest.wid)
+            for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+                guard let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: mapped, mouseButton: .left) else { continue }
+                ev.setIntegerValueField(.mouseEventClickState, value: 1)
+                SkyLight.postEvent(ev, toPid: dest.pid, windowID: dest.wid, windowLocation: dest.winLoc)
+            }
+            lastKeyTarget = (dest.pid, dest.wid)
+            if debugInput { log("replayed first click -> pid=\(dest.pid) wid=\(dest.wid) local=\(dest.winLoc)") }
+        }
+        DispatchQueue.main.async(execute: onPress)
+    }
+
+    /// A fresh mouse event like `e` (type, button, click count, modifiers, pressure) at `p`:
+    /// a copy of the real event carries the terminal's routing fields, and the app drops some.
+    private static func freshMouse(like e: CGEvent, at p: CGPoint) -> CGEvent? {
+        let button = CGMouseButton(rawValue: UInt32(e.getIntegerValueField(.mouseEventButtonNumber))) ?? .left
+        guard let n = CGEvent(mouseEventSource: nil, mouseType: e.type, mouseCursorPosition: p, mouseButton: button) else { return nil }
+        n.setIntegerValueField(.mouseEventClickState, value: e.getIntegerValueField(.mouseEventClickState))
+        n.setDoubleValueField(.mouseEventPressure, value: e.getDoubleValueField(.mouseEventPressure))
+        n.setIntegerValueField(.mouseEventDeltaX, value: e.getIntegerValueField(.mouseEventDeltaX))
+        n.setIntegerValueField(.mouseEventDeltaY, value: e.getIntegerValueField(.mouseEventDeltaY))
+        n.flags = e.flags
+        return n
+    }
+
+    /// A fresh key event like `e` (key, characters, modifiers, repeat), for the same reason.
+    private static func freshKey(like e: CGEvent) -> CGEvent? {
+        let code = CGKeyCode(e.getIntegerValueField(.keyboardEventKeycode))
+        guard let n = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: e.type == .keyDown) else { return nil }
+        n.type = e.type
+        n.flags = e.flags
+        n.setIntegerValueField(.keyboardEventAutorepeat, value: e.getIntegerValueField(.keyboardEventAutorepeat))
+        var length = 0
+        var chars = [UniChar](repeating: 0, count: 8)
+        e.keyboardGetUnicodeString(maxStringLength: 8, actualStringLength: &length, unicodeString: &chars)
+        if length > 0 { n.keyboardSetUnicodeString(stringLength: length, unicodeString: chars) }
+        return n
+    }
+
+    // MARK: - Text clicks
+
+    private static let textRoles: Set<String> = [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole, "AXSearchField"]
+
+    /// The text element under `p`, if it's one AppKit edits (text views and fields).
+    private func textElement(at p: CGPoint, pid: pid_t) -> AXUIElement? {
+        let app = pid == targetPID ? appAX : AXUIElementCreateApplication(pid)
+        var el: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &el) == .success, let el else { return nil }
+        var role: CFTypeRef?
+        AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role)
+        return Self.textRoles.contains(role as? String ?? "") ? el : nil
+    }
+
+    /// A click in a text view or field. The app is never active, so to AppKit every click is a
+    /// click into a background window: it only tries to make the window key (which can't stick)
+    /// and leaves the selection alone. So the selection is set the way the click would have:
+    /// the caret at the character (1 click), the word (2), the line (3); shift extends. And the
+    /// element gets the keyboard.
+    private func placeCaret(in el: AXUIElement, at p: CGPoint, clicks: Int, extend: Bool) {
+        func range(_ attr: String, _ param: AXValue) -> CFRange? {
+            var out: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(el, attr as CFString, param, &out) == .success, let out else { return nil }
+            var r = CFRange()
+            return AXValueGetValue(out as! AXValue, .cfRange, &r) ? r : nil
+        }
+        var pt = p
+        guard let pv = AXValueCreate(.cgPoint, &pt), let at = range(kAXRangeForPositionParameterizedAttribute, pv) else { return }
+        var sel = CFRange(location: at.location, length: 0)
+        switch clicks {
+        case 2:
+            var v: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &v) == .success, let s = v as? String {
+                let u = Array(s.utf16)
+                func isWord(_ i: Int) -> Bool {
+                    guard i >= 0, i < u.count, let sc = Unicode.Scalar(u[i]) else { return false }
+                    return CharacterSet.alphanumerics.contains(sc) || sc == "_"
+                }
+                var a = at.location, b = at.location
+                while isWord(a - 1) { a -= 1 }
+                while isWord(b) { b += 1 }
+                sel = CFRange(location: a, length: max(0, b - a))
+            }
+        case 3...:
+            var line: CFTypeRef?
+            var idx = at.location
+            if let iv = CFNumberCreate(nil, .cfIndexType, &idx),
+               AXUIElementCopyParameterizedAttributeValue(el, kAXLineForIndexParameterizedAttribute as CFString, iv, &line) == .success,
+               let line, let lr = range(kAXRangeForLineParameterizedAttribute, line as! AXValue) {
+                sel = lr
+            }
+        default:
+            if extend {
+                var cur: CFTypeRef?
+                var r = CFRange()
+                if AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &cur) == .success, let cur,
+                   AXValueGetValue(cur as! AXValue, .cfRange, &r) {
+                    let lo = min(r.location, at.location), hi = max(r.location + r.length, at.location)
+                    sel = CFRange(location: lo, length: hi - lo)
+                }
+            }
+        }
+        AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if let sv = AXValueCreate(.cfRange, &sel) {
+            let err = AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, sv)
+            if debugInput { log("text click x\(clicks): selection -> \(sel.location),\(sel.length) (\(err.rawValue))") }
+        }
     }
 
     private func handleDrag(_ e: CGEvent) -> Unmanaged<CGEvent>? {
@@ -429,11 +571,19 @@ final class InputTap: @unchecked Sendable {
         guard let off = s.offset, let ev = e.copy() else { return }
         let mapped = map(e.location, hostOrigin: hostOrigin, offset: off, layout: s.layout)
         deliverQueue.async { [self] in
-            guard let d = delivery else { return }
-            if ending { delivery = nil }
+            guard var d = delivery else { return }
+            if ending { delivery = nil } else { d.dragged = true; delivery = d }
             guard !d.dropped else { return }
-            ev.location = mapped
-            SkyLight.postEvent(ev, toPid: d.dest, windowID: d.window, windowLocation: CGPoint(x: mapped.x - d.windowOrigin.x, y: mapped.y - d.windowOrigin.y))
+            if let fresh = Self.freshMouse(like: ev, at: mapped) {
+                SkyLight.postEvent(fresh, toPid: d.dest, windowID: d.window, windowLocation: CGPoint(x: mapped.x - d.windowOrigin.x, y: mapped.y - d.windowOrigin.y))
+            }
+            if ending, !d.dragged, let text = d.text {
+                // After AppKit has handled the click itself (it puts the old selection back).
+                let clicks = Int(ev.getIntegerValueField(.mouseEventClickState)), extend = ev.flags.contains(.maskShift), point = d.point
+                deliverQueue.asyncAfter(deadline: .now() + 0.08) { [self] in
+                    placeCaret(in: text, at: point, clicks: clicks, extend: extend)
+                }
+            }
         }
     }
 
@@ -551,6 +701,17 @@ final class InputTap: @unchecked Sendable {
         let flags = event.flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift])
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
+        // Modifier changes go to both: the app needs them, and the system needs to know cmd is
+        // held for its own shortcuts (cmd+tab).
+        if type == .flagsChanged {
+            if let ev = event.copy() {
+                deliverQueue.async { [self] in
+                    let dest = lastKeyTarget ?? (targetPID, state.withLock { $0.targetWindow })
+                    SkyLight.postEvent(Self.freshKey(like: ev) ?? ev, toPid: dest.pid, windowID: dest.wid)
+                }
+            }
+            return pass(event)
+        }
         if type == .keyDown {
             if flags == .maskControl && keyCode == 12 { // ctrl+q: close the pane
                 DispatchQueue.main.async(execute: onClose)
@@ -581,6 +742,7 @@ final class InputTap: @unchecked Sendable {
         }
 
         guard let ev = event.copy() else { return nil }
+        let isDown = type == .keyDown
         deliverQueue.async { [self] in
             let st = state.withLock { $0 }
             // A sheet or Open/Save panel over the middle of the pane gets the keys; once it's gone,
@@ -603,21 +765,25 @@ final class InputTap: @unchecked Sendable {
             }
             if awakeWindows.insert(keyDest.wid).inserted {
                 SkyLight.silentActivate(pid: keyDest.pid, windowID: keyDest.wid)
+            } else if isDown, now - lastKeyAt > 0.5 {
+                SkyLight.markActive(pid: keyDest.pid, windowID: keyDest.wid)
             }
-            SkyLight.postEvent(ev, toPid: keyDest.pid, windowID: keyDest.wid)
+            if isDown { lastKeyAt = now }
+            SkyLight.postEvent(Self.freshKey(like: ev) ?? ev, toPid: keyDest.pid, windowID: keyDest.wid)
         }
         return nil
     }
 
     /// Returns true if `(mapped, winLoc)` is on a window resize border or empty draggable titlebar chrome
     /// (allowing real toolbar buttons, tabs, and search fields in the titlebar to remain clickable).
-    private func isDraggableFrame(mapped: CGPoint, winLoc: CGPoint, windowFrame: CGRect) -> Bool {
+    private func isDraggableFrame(mapped: CGPoint, winLoc: CGPoint, windowFrame: CGRect, titleBand: CGFloat) -> Bool {
         // 1. Outer 4pt resize border of the window
         if windowFrame.contains(mapped), !windowFrame.insetBy(dx: 4, dy: 4).contains(mapped) {
             return true
         }
-        // 2. Only inspect the top 42pt titlebar band (0.000ms cost for the rest of the window!)
-        guard winLoc.y < 42 else { return false }
+        // 2. Only the title bar and toolbar (the window's own, not a fixed height: a text view
+        //    starts right under a plain title bar).
+        guard winLoc.y < titleBand else { return false }
 
         var el: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(appAX, Float(mapped.x), Float(mapped.y), &el)
