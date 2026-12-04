@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Raw-mode terminal access: size, raw mode, and atomic writes to stdout.
+/// Raw-mode terminal access: pixel/cell size, raw mode, and atomic writes to stdout.
 final class TTY {
     struct Size: Equatable {
         var rows: Int, cols: Int, width: Int, height: Int
@@ -15,7 +15,9 @@ final class TTY {
 
     func size() -> Size {
         var ws = winsize()
-        guard ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 else { return Size(rows: 24, cols: 80, width: 0, height: 0) }
+        guard ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 else {
+            return Size(rows: 24, cols: 80, width: 0, height: 0)
+        }
         return Size(rows: Int(ws.ws_row), cols: Int(ws.ws_col), width: Int(ws.ws_xpixel), height: Int(ws.ws_ypixel))
     }
 
@@ -33,7 +35,7 @@ final class TTY {
 
     func write(_ s: String) { write(Array(s.utf8)) }
 
-    /// Writes all bytes as one locked unit so frames and status lines never interleave.
+    /// Writes all bytes atomically under a lock so frames and status output never interleave.
     func write(_ bytes: [UInt8]) {
         guard !bytes.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }

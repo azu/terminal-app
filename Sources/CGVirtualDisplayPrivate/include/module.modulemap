@@ -1,0 +1,4 @@
+module CGVirtualDisplayPrivate {
+    umbrella header "CGVirtualDisplayPrivate.h"
+    export *
+}

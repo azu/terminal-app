@@ -1,38 +1,42 @@
 import AppKit
 import UniformTypeIdentifiers
 
-/// Commands for agents (and scripts) to use the app running in a pane, the way simulator
-/// tools drive a simulator: list panes, screenshot, read the UI, press, tap, type, keys,
-/// scroll. Through Accessibility: nothing moves the user's mouse or takes their keyboard
-/// (except keys that aren't menu shortcuts, which need the app to be active).
+/// Simulator-style CLI commands for agents and scripts operating on a running pane.
+/// `screenshot` signals the running pane (`SIGUSR1`) so it saves its current FramePump buffer
+/// without starting a second ScreenCaptureKit stream (which would interrupt with error -3805).
 enum Agent {
-    // MARK: Registry: each pane writes one file while it runs.
-
     struct Pane: Codable {
-        let pid: pid_t          // terminal-app's
+        let pid: pid_t
         let appPID: pid_t
         let app: String
         let windowID: CGWindowID
-        let block: String?      // Rex pane (REX_BLOCK)
+        let block: String?
     }
 
-    static let registry = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/terminal-app/panes")
+    static let registry = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/terminal-app/panes")
+
     static func register(_ p: Pane) {
         try? FileManager.default.createDirectory(at: registry, withIntermediateDirectories: true)
         try? JSONEncoder().encode(p).write(to: registry.appendingPathComponent("\(p.pid).json"))
     }
-    static func unregister() { try? FileManager.default.removeItem(at: registry.appendingPathComponent("\(getpid()).json")) }
+
+    static func unregister() {
+        try? FileManager.default.removeItem(at: registry.appendingPathComponent("\(getpid()).json"))
+    }
 
     static func panes() -> [Pane] {
         let files = (try? FileManager.default.contentsOfDirectory(at: registry, includingPropertiesForKeys: nil)) ?? []
         return files.compactMap { url in
-            guard let p = try? JSONDecoder().decode(Pane.self, from: Data(contentsOf: url)) else { return nil }
-            if kill(p.pid, 0) != 0 { try? FileManager.default.removeItem(at: url); return nil }   // gone
+            guard let data = try? Data(contentsOf: url),
+                  let p = try? JSONDecoder().decode(Pane.self, from: data) else { return nil }
+            if kill(p.pid, 0) != 0 && errno == ESRCH {
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
             return p
         }.sorted { $0.pid < $1.pid }
     }
-
-    // MARK: Commands
 
     static let usage = """
     terminal-app ls [--json]                 panes running an app
@@ -40,26 +44,30 @@ enum Agent {
     terminal-app ui [--json]                 the window's controls: id, role, label, frame (window points)
     terminal-app press LABEL|#ID             press a control (button, checkbox, menu item…)
     terminal-app tap X Y                     press the control at window point X Y (a text field gets focus)
-    terminal-app type TEXT                   type into the focused text field (or, if there's none Accessibility can
-                                             reach, as keystrokes: activates the app)
-    terminal-app key KEYS                    cmd+s (its menu item), return, esc, tab, up… (activates the app)
+    terminal-app type TEXT                   type into the focused text field (or as keystrokes)
+    terminal-app key KEYS                    cmd+s (menu item), return, esc, tab, up…
     terminal-app scroll up|down|top|bottom   scroll the window's scroll area
-      --pane NAME|BLOCK|PID                  which pane (default: the only one, or the newest)
+      --pane NAME|BLOCK|PID                       which pane (default: the only one, or the newest)
     """
 
-    /// Runs `args` if it's an agent command; nil if it isn't one.
     static func run(_ args: [String]) async -> Int32? {
         var args = args
         var paneSel: String?
-        if let i = args.firstIndex(of: "--pane"), i + 1 < args.count { paneSel = args[i + 1]; args.removeSubrange(i...(i + 1)) }
-        guard let cmd = args.first, ["ls", "screenshot", "ui", "press", "tap", "type", "key", "scroll"].contains(cmd) else { return nil }
+        if let i = args.firstIndex(of: "--pane"), i + 1 < args.count {
+            paneSel = args[i + 1]
+            args.removeSubrange(i...(i + 1))
+        }
+        guard let cmd = args.first,
+              ["ls", "screenshot", "ui", "press", "tap", "type", "key", "scroll"].contains(cmd) else {
+            return nil
+        }
         let rest = Array(args.dropFirst())
         do {
             if cmd == "ls" { list(json: rest.contains("--json")); return 0 }
             let pane = try select(paneSel)
+            if cmd == "screenshot" { try await screenshot(pane, path: rest.first); return 0 }
             let w = try window(pane)
             switch cmd {
-            case "screenshot": try await screenshot(pane, path: rest.first)
             case "ui": printTree(w, json: rest.contains("--json"))
             case "press":
                 guard let q = rest.first else { throw AppError(usage) }
@@ -69,8 +77,8 @@ enum Agent {
                 guard rest.count == 2, let x = Double(rest[0]), let y = Double(rest[1]) else { throw AppError(usage) }
                 try tap(pane, w, CGPoint(x: x, y: y))
             case "type":
-                guard let text = rest.first else { throw AppError(usage) }
-                try type(pane, text: rest.joined(separator: " ").isEmpty ? text : rest.joined(separator: " "))
+                guard !rest.isEmpty else { throw AppError(usage) }
+                try type(pane, text: rest.joined(separator: " "))
             case "key":
                 guard let k = rest.first else { throw AppError(usage) }
                 try key(pane, k)
@@ -89,7 +97,8 @@ enum Agent {
         let ps = panes()
         if json {
             let data = (try? JSONEncoder().encode(ps)) ?? Data("[]".utf8)
-            print(String(decoding: data, as: UTF8.self)); return
+            print(String(decoding: data, as: UTF8.self))
+            return
         }
         if ps.isEmpty { print("no panes running an app"); return }
         for p in ps { print("\(p.app)\tpid \(p.appPID)\twindow \(p.windowID)\t\(p.block ?? "")") }
@@ -99,11 +108,14 @@ enum Agent {
         let ps = panes()
         guard !ps.isEmpty else { throw AppError("no panes running an app: start one with terminal-app open APP") }
         guard let sel else { return ps.last! }
-        if let p = ps.first(where: { $0.block == sel || "\($0.appPID)" == sel || "\($0.pid)" == sel || $0.app.localizedCaseInsensitiveCompare(sel) == .orderedSame }) { return p }
+        if let p = ps.first(where: {
+            $0.block == sel || "\($0.appPID)" == sel || "\($0.pid)" == sel ||
+            $0.app.localizedCaseInsensitiveCompare(sel) == .orderedSame
+        }) { return p }
         throw AppError("no pane \"\(sel)\" (see terminal-app ls)")
     }
 
-    // MARK: Accessibility
+    // MARK: - Accessibility
 
     private static func attr(_ e: AXUIElement, _ a: String) -> CFTypeRef? {
         var v: CFTypeRef?
@@ -113,7 +125,8 @@ enum Agent {
     private static func frame(_ e: AXUIElement) -> CGRect? {
         guard let pv = attr(e, kAXPositionAttribute), let sv = attr(e, kAXSizeAttribute) else { return nil }
         var p = CGPoint.zero, s = CGSize.zero
-        AXValueGetValue(pv as! AXValue, .cgPoint, &p); AXValueGetValue(sv as! AXValue, .cgSize, &s)
+        AXValueGetValue(pv as! AXValue, .cgPoint, &p)
+        AXValueGetValue(sv as! AXValue, .cgSize, &s)
         return CGRect(origin: p, size: s)
     }
     private static func label(_ e: AXUIElement) -> String {
@@ -144,7 +157,6 @@ enum Agent {
         throw AppError("\(p.app)'s window isn't reachable through Accessibility")
     }
 
-    /// Every element with its id (child indices from the window, e.g. 0.3.1).
     private static func walk(_ e: AXUIElement, _ id: String, _ depth: Int, _ f: (AXUIElement, String, Int) -> Void) {
         f(e, id, depth)
         guard depth < 40 else { return }
@@ -157,19 +169,18 @@ enum Agent {
         walk(w, "", 0) { e, id, depth in
             let role = (attr(e, kAXRoleAttribute) as? String ?? "?").replacingOccurrences(of: "AX", with: "")
             let l = label(e), v = value(e), acts = actions(e)
-            // Skip unlabelled layout groups with nothing to do.
             if l.isEmpty && v == nil && acts.isEmpty && ["Group", "SplitGroup", "ScrollArea", "LayoutArea", "Unknown"].contains(role) && depth > 0 { return }
-            var row: [String: Any] = ["id": "#" + (id.isEmpty ? "w" : id), "role": role]
+            var row: [String: Any] = ["id": "#" + (id.isEmpty ? "w" : id), "role": role, "depth": depth]
             if !l.isEmpty { row["label"] = l }
             if let v { row["value"] = v }
             if let f = frame(e) { row["frame"] = [Int(f.minX - origin.x), Int(f.minY - origin.y), Int(f.width), Int(f.height)] }
             if !acts.isEmpty { row["actions"] = acts.map { $0.replacingOccurrences(of: "AX", with: "").lowercased() } }
-            row["depth"] = depth
             rows.append(row)
         }
         if json {
-            let data = (try? JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])) ?? Data()
-            print(String(decoding: data, as: UTF8.self)); return
+            let data = (try? JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])) ?? Data("[]".utf8)
+            print(String(decoding: data, as: UTF8.self))
+            return
         }
         for r in rows {
             var line = String(repeating: "  ", count: min(r["depth"] as! Int, 12)) + "[\(r["id"]!)] \(r["role"]!)"
@@ -181,7 +192,6 @@ enum Agent {
         }
     }
 
-    /// `#id` from `ui`, else the first control whose label (or value) is `q`.
     private static func find(_ w: AXUIElement, _ q: String) -> AXUIElement? {
         var byID: AXUIElement?, byLabel: AXUIElement?, byValue: AXUIElement?
         let wantID = q.hasPrefix("#") ? String(q.dropFirst()) : nil
@@ -199,7 +209,6 @@ enum Agent {
             guard AXUIElementPerformAction(e, a as CFString) == .success else { break }
             return
         }
-        // Text fields and other focusable controls: focus them.
         if AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success { return }
         throw AppError("that control can't be pressed (actions: \(acts.joined(separator: ", ")))")
     }
@@ -211,7 +220,6 @@ enum Agent {
         guard AXUIElementCopyElementAtPosition(app, Float(wf.minX + pt.x), Float(wf.minY + pt.y), &el) == .success, var e = el else {
             throw AppError("nothing at \(Int(pt.x)),\(Int(pt.y))")
         }
-        // The nearest pressable (or focusable) control at that point.
         for _ in 0..<6 {
             if !actions(e).isEmpty || (attr(e, kAXRoleAttribute) as? String).map({ [kAXTextFieldRole, kAXTextAreaRole].contains($0) }) == true { break }
             guard let parent = attr(e, kAXParentAttribute) else { break }
@@ -222,27 +230,21 @@ enum Agent {
 
     private static func type(_ p: Pane, text: String) throws {
         let app = AXUIElementCreateApplication(p.appPID)
-        // Inserting as the selection types at the cursor (and replaces a selection), like typing.
         if let focused = attr(app, kAXFocusedUIElementAttribute),
            AXUIElementSetAttributeValue(focused as! AXUIElement, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
             return
         }
-        // An editor Accessibility can't reach (Sublime Text, terminals, games): real keystrokes,
-        // which need the app active.
-        SkyLight.setFront(pid: p.appPID, windowID: p.windowID)
-        usleep(150_000)
+        SkyLight.silentActivate(pid: p.appPID, windowID: p.windowID)
         for unit in text.utf16 {
             var u = unit
             let isNewline = unit == 10
             for down in [true, false] {
                 let e = CGEvent(keyboardEventSource: nil, virtualKey: isNewline ? 36 : 0, keyDown: down)!
                 if !isNewline { e.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u) }
-                e.postToPid(p.appPID)
+                SkyLight.postEvent(e, toPid: p.appPID)
             }
-            usleep(15_000)
+            usleep(10_000)
         }
-        // The app drops keys still queued if it stops being active: let it take them first.
-        usleep(useconds_t(min(2_000_000, 200_000 + text.utf16.count * 5_000)))
     }
 
     private static let keyCodes: [String: CGKeyCode] = [
@@ -255,39 +257,43 @@ enum Agent {
         let parts = spec.lowercased().split(separator: "+").map(String.init)
         guard let k = parts.last else { throw AppError(usage) }
         let mods = Set(parts.dropLast())
-        // A menu shortcut: press its menu item (no need to activate the app).
         if mods.contains("cmd") || mods.contains("command"), k.count == 1, let item = menuItem(p, key: k, mods: mods) {
-            try perform(item); return
+            try perform(item)
+            return
         }
-        // Other keys go to the active app: activate it, as clicking into the pane does.
         guard let code = keyCodes[k] ?? letterCode(k) else { throw AppError("unknown key \"\(k)\"") }
         var flags = CGEventFlags()
         for m in mods {
-            switch m { case "cmd", "command": flags.insert(.maskCommand); case "shift": flags.insert(.maskShift)
-            case "ctrl", "control": flags.insert(.maskControl); case "alt", "opt", "option": flags.insert(.maskAlternate); default: break }
+            switch m {
+            case "cmd", "command": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "ctrl", "control": flags.insert(.maskControl)
+            case "alt", "opt", "option": flags.insert(.maskAlternate)
+            default: break
+            }
         }
-        SkyLight.setFront(pid: p.appPID, windowID: p.windowID)
-        usleep(150_000)
+        SkyLight.silentActivate(pid: p.appPID, windowID: p.windowID)
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
             e.flags = flags
-            e.postToPid(p.appPID)
-            usleep(20_000)
+            SkyLight.postEvent(e, toPid: p.appPID)
+            usleep(15_000)
         }
     }
 
     private static func letterCode(_ k: String) -> CGKeyCode? {
-        let map: [Character: CGKeyCode] = ["a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12,
-            "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26,
-            "8": 28, "0": 29, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46]
+        let map: [Character: CGKeyCode] = [
+            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12,
+            "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23,
+            "9": 25, "7": 26, "8": 28, "0": 29, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40,
+            "n": 45, "m": 46,
+        ]
         return k.count == 1 ? map[k.first!] : nil
     }
 
-    /// The app's menu item with this command-key shortcut.
     private static func menuItem(_ p: Pane, key: String, mods: Set<String>) -> AXUIElement? {
         let app = AXUIElementCreateApplication(p.appPID)
         guard let bar = attr(app, kAXMenuBarAttribute) else { return nil }
-        // kAXMenuItemCmdModifiers: shift 1, option 2, control 4, no-command 8.
         var want = 0
         if mods.contains("shift") { want |= 1 }
         if mods.contains("alt") || mods.contains("opt") || mods.contains("option") { want |= 2 }
@@ -296,7 +302,10 @@ enum Agent {
         func search(_ e: AXUIElement, _ depth: Int) {
             guard found == nil, depth < 6 else { return }
             if let c = attr(e, kAXMenuItemCmdCharAttribute) as? String, c.lowercased() == key,
-               (attr(e, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0) == want { found = e; return }
+               (attr(e, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0) == want {
+                found = e
+                return
+            }
             for k in children(e) { search(k, depth + 1) }
         }
         search(bar as! AXUIElement, 0)
@@ -322,29 +331,26 @@ enum Agent {
         AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
     }
 
-    // MARK: Screenshot
+    static func screenshotRequest(_ pid: pid_t) -> URL {
+        registry.appendingPathComponent("\(pid).screenshot")
+    }
 
-    /// Where a pane writes the PNG it was asked for (`screenshotRequest` holds the path).
-    static func screenshotRequest(_ pid: pid_t) -> URL { registry.appendingPathComponent("\(pid).screenshot") }
-
-    /// Asks the pane for its current frame: a capture of our own would interrupt the pane's
-    /// stream (ScreenCaptureKit stops the other one, error -3805).
     private static func screenshot(_ p: Pane, path: String?) async throws {
         let out = URL(fileURLWithPath: path ?? (NSTemporaryDirectory() + "terminal-app-\(p.app.replacingOccurrences(of: " ", with: "-"))-\(Int(Date().timeIntervalSince1970)).png")).standardizedFileURL
         let req = screenshotRequest(p.pid)
         try out.path.write(to: req, atomically: true, encoding: .utf8)
         kill(p.pid, SIGUSR1)
-        for _ in 0..<60 where FileManager.default.fileExists(atPath: req.path) { try await Task.sleep(nanoseconds: 50_000_000) }
+        for _ in 0..<60 where FileManager.default.fileExists(atPath: req.path) {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
         if FileManager.default.fileExists(atPath: req.path) {
             try? FileManager.default.removeItem(at: req)
             throw AppError("the pane didn't answer")
         }
-        guard FileManager.default.fileExists(atPath: out.path) else { throw AppError("the pane has no picture yet") }
-        let w = try window(p)
-        let size = frame(w)?.size ?? .zero
+        guard FileManager.default.fileExists(atPath: out.path) else {
+            throw AppError("the pane has no picture yet")
+        }
+        let size = (try? window(p)).flatMap(frame)?.size ?? .zero
         print("\(out.path)\t\(Int(size.width))x\(Int(size.height)) points (window coordinates for tap)")
     }
 }
-
-@_silgen_name("_AXUIElementGetWindow")
-private func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError

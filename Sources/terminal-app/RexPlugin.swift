@@ -1,12 +1,15 @@
 import AppKit
+import Foundation
 
-/// `terminal-app rex install`: commands in Rex's command palette, the way other Rex tools
-/// add theirs: a Lua file next to init.lua, loaded by one line in it.
+/// `terminal-app rex install|uninstall`: adds "Terminal App: Open App in a Pane…"
+/// to Rex's command palette (Cmd+Shift+P) via `~/.config/rex/terminal-app.lua`.
 enum RexPlugin {
     static let configDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/rex")
     static let pluginFile = configDir.appendingPathComponent("terminal-app.lua")
     static let initFile = configDir.appendingPathComponent("init.lua")
-    static var loadLine: String { "dofile(\"\(pluginFile.path)\") -- terminal-app: Rex actions (terminal-app rex uninstall removes this line)" }
+    static var loadLine: String {
+        "dofile(\"\(pluginFile.path)\") -- terminal-app: Rex actions (terminal-app rex uninstall removes this line)"
+    }
 
     static func install() throws {
         let bin = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
@@ -28,7 +31,9 @@ enum RexPlugin {
 
     static func uninstall() throws {
         if var initLua = try? String(contentsOf: initFile, encoding: .utf8), initLua.contains(loadLine) {
-            initLua = initLua.replacingOccurrences(of: loadLine + "\n", with: "").replacingOccurrences(of: loadLine, with: "")
+            initLua = initLua
+                .replacingOccurrences(of: loadLine + "\n", with: "")
+                .replacingOccurrences(of: loadLine, with: "")
             try initLua.write(to: initFile, atomically: true, encoding: .utf8)
         }
         try? FileManager.default.removeItem(at: pluginFile)
@@ -46,7 +51,6 @@ enum RexPlugin {
         p.waitUntilExit()
     }
 
-    /// App names for the picker: running apps first, then installed ones.
     static func listApps() {
         var seen = Set<String>()
         var names: [String] = []
@@ -67,14 +71,13 @@ enum RexPlugin {
 
     private static func lua(binary: String) -> String {
         """
-        -- terminal-app for Rex: run macOS apps in a pane, from the command palette.
+        -- terminal-app for Rex: run macOS apps inside a Rex pane, from the command palette.
         -- Written by `terminal-app rex install`, which rewrites it: put your own changes in init.lua.
         -- Remove with `terminal-app rex uninstall`.
 
         local TA = "\(binary)"
         local SHELL = "com.superlogical.terminal.shell"
 
-        -- What rex.ui.pick or rex.ui.input returned, as a string; nil when cancelled.
         local function answer(r)
           if type(r) == "string" then return r end
           if type(r) ~= "table" or r.cancelled then return nil end
@@ -84,7 +87,6 @@ enum RexPlugin {
           return r[1]
         end
 
-        -- A new pane to the right of the focused one, running terminal-app; it closes when the app's pane ends.
         local function open_in_pane(ctx, args, label)
           local argv = { TA, "open" }
           for _, a in ipairs(args) do argv[#argv + 1] = a end
@@ -108,8 +110,6 @@ enum RexPlugin {
           local app = answer(rex.ui.pick{ title = "Open which app in a pane?", confirm = "Open", items = apps() })
           if app then open_in_pane(ctx, { app }, app) end
         end }
-
-
         """
     }
 }

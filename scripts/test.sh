@@ -1,6 +1,6 @@
 #!/bin/bash
-# End-to-end test in a real Rex pane. It moves the mouse and clicks: don't touch the
-# mouse while it runs (about a minute). Run it from a Rex pane: ./scripts/test.sh
+# End-to-end test in real Rex panes, with real mouse and keyboard input: don't touch the
+# mouse or keyboard while it runs (about two minutes). Run it from a Rex pane: ./scripts/test.sh
 set -u
 cd "$(dirname "$0")/.."
 LOG=~/Library/Logs/terminal-app.log
@@ -16,11 +16,18 @@ check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')";
 swift build -c release 2>&1 | tail -1
 swiftc -O -o "$KIT" scripts/testkit.swift || exit 2
 printf 'ALPHA BRAVO CHARLIE DELTA\n' > "$DOC"; for i in $(seq 1 300); do echo "line $i of a long document" >> "$DOC"; done
+DISPLAYS0=$("$KIT" displays)
 
-PANE=$(rex split -b "$REX_BLOCK" --focus=false)
-sleep 2   # let its shell start
-trap 'rex send-key -b "$PANE" ctrl+q >/dev/null 2>&1; sleep 1; rex block close "$PANE" >/dev/null 2>&1' EXIT
-sleep 1
+PANE=$(rex split -b "$REX_BLOCK" --focus=false)              # the app's pane
+OTHER=$(rex split -b "$PANE" --split=below --focus=false)    # a plain shell next to it
+sleep 2   # let their shells start
+cleanup() {
+  rex send-key -b "$PANE" ctrl+q >/dev/null 2>&1; sleep 1
+  rex block close "$PANE" "$OTHER" >/dev/null 2>&1
+  osascript -e 'quit app "Calculator"' >/dev/null 2>&1
+  osascript -e 'tell application "TextEdit" to close (every document whose name is "test-doc.txt") saving no' >/dev/null 2>&1
+}
+trap cleanup EXIT
 
 lines() { wc -l < "$LOG"; }
 since() { tail -n +$(($1 + 1)) "$LOG"; }
@@ -37,14 +44,12 @@ start() {
 # screen) and WX WY (the window's offset inside the pane)
 calibrate() {
   local n; n=$(lines)
-  open -a Rex; sleep 0.4   # Rex reports the mouse only while it's the active app
+  open -a Rex; sleep 0.4
   read -r RX RY RW RH < <("$KIT" rex)
-  # sweep across Rex's window until the pane has seen the cursor (twice, at rest)
   for x in $(seq $((RX + RW - 30)) -40 $((RX + 30))); do
-    "$KIT" move "$x" $((RY + RH / 2)); sleep 0.12; "$KIT" move $((x + 3)) $((RY + RH / 2)); sleep 0.12
+    "$KIT" move "$x" $((RY + RH / 3)); sleep 0.12; "$KIT" move $((x + 3)) $((RY + RH / 3)); sleep 0.12
     since "$n" | grep -q calibrated && break; done
   local off geo
-  since "$n" | grep -q calibrated || echo "        (no new calibration: using the last one)"
   off=$(grep calibrated "$LOG" | tail -1 | sed -E 's/.*offset \(([-0-9.]+), ([-0-9.]+)\).*/\1 \2/')
   geo=$(grep geometry "$LOG" | tail -1 | sed -E 's/.*window=([-0-9]+),([-0-9]+) content=([-0-9]+),([-0-9]+).*/\1 \2 \3 \4/')
   read -r OX OY <<< "$off"; read -r GX GY CX CY <<< "$geo"
@@ -53,26 +58,55 @@ calibrate() {
 }
 # at X Y: screen point of window point X Y
 at() { echo $((PX + WX + $1)) $((PY + WY + $2)); }
+calc() { "$KIT" calc | sed -E 's/.*\| //'; }
 
-echo "Calculator"
+echo "Calculator: mouse"
 osascript -e 'quit app "Calculator"' >/dev/null 2>&1; sleep 0.5
 N=$(lines)
 start open Calculator && ok "starts" || bad "starts"
 since "$N" | grep -o 't+[0-9]*ms first frame' | sed 's/^/        /'
 calibrate
-for k in "88 155" "33 210" "198 320" "88 320" "198 375"; do "$KIT" click $(at $k); sleep 0.25; done   # C 7 + 2 =
-check "7 + 2 = 9" "$("$KIT" calc | grep -o '9$')" "9"
-since "$N" | grep -o 'press -> next frame [0-9]*ms' | sed 's/^/        /' | head -5
+for k in "88 155" "33 210" "198 320" "88 320" "198 375"; do "$KIT" click $(at $k); sleep 0.25; done   # AC 7 + 2 =
+check "7 + 2 = 9" "$(calc)" "9"
+check "Rex stays the active app" "$("$KIT" front)" "Rex"
+since "$N" | grep -o 'click -> next frame [0-9.]*ms' | sed 's/^/        /' | head -5
 
-echo "Zoom the pane (new display), click, unzoom"
-N=$(lines)
-rex zoom -b "$PANE" --on; for _ in $(seq 1 40); do sleep 0.2; since "$N" | grep -q 'display swapped' && break; done; sleep 0.5
-since "$N" | grep -q 'display swapped' && ok "grows" || bad "grows"
+echo "Calculator: keyboard"
+"$KIT" click $(at 88 155); sleep 0.3           # AC, and the pane has the keyboard
+for k in "28" "28 shift" "20" "24"; do "$KIT" key $k; sleep 0.15; done   # 8 * 3 =
+sleep 0.3
+check "typed 8*3= gives 24" "$(calc)" "24"
+check "Rex still the active app" "$("$KIT" front)" "Rex"
+
+echo "Other panes and Rex shortcuts"
+rex focus "$OTHER"; sleep 0.6
+for k in 7 16 6; do "$KIT" key $k; sleep 0.06; done   # x y z
+sleep 0.4
+rex capture -b "$OTHER" 2>/dev/null | grep -q xyz && ok "typing goes to the focused pane" || bad "typing goes to the focused pane"
+rex send-key -b "$OTHER" ctrl+u >/dev/null 2>&1
+check "the app didn't get it" "$(calc)" "24"
+rex focus "$PANE"; sleep 0.4
+"$KIT" click $(at 88 155); sleep 0.3
+check "cmd+tab still works" "$("$KIT" switcher)" "shown"
+sleep 0.8; open -a Rex; sleep 0.5
+
+echo "Agent commands"
+"$BIN" ls | grep -q Calculator && ok "ls" || bad "ls"
+"$BIN" ui | grep -q -E '"(All Clear|Clear)"' && ok "ui" || bad "ui"
+"$BIN" press "All Clear" >/dev/null 2>&1 || "$BIN" press Clear >/dev/null 2>&1
+for b in 6 Multiply 7 Equals; do "$BIN" press "$b" >/dev/null || bad "press $b"; done
+check "press 6 x 7 = 42" "$(calc)" "42"
+SHOT=$("$BIN" screenshot "$PWD/.build/test-shot.png" | cut -f1)
+[ -s "$SHOT" ] && ok "screenshot" || bad "screenshot"
+"$BIN" ls | grep -q Calculator && ok "pane survives agent commands" || bad "pane survives agent commands"
+
+echo "Zoom the pane, click, unzoom"
+rex zoom -b "$PANE" --on; sleep 2
 calibrate; "$KIT" click $(at 88 155); sleep 0.25; "$KIT" click $(at 33 210); sleep 0.3
-check "click after zoom" "$("$KIT" calc | grep -o '7$')" "7"
-rex zoom -b "$PANE" --off; sleep 1.5
+check "click after zoom" "$(calc)" "7"
+rex zoom -b "$PANE" --off; sleep 2
 calibrate; "$KIT" click $(at 88 155); sleep 0.25; "$KIT" click $(at 88 320); sleep 0.3
-check "click after unzoom" "$("$KIT" calc | grep -o '2$')" "2"
+check "click after unzoom" "$(calc)" "2"
 osascript -e 'quit app "Calculator"' >/dev/null 2>&1
 
 echo "TextEdit: select, title bar, scroll"
@@ -81,14 +115,17 @@ start open --window test-doc.txt TextEdit && ok "starts" || bad "starts"
 calibrate
 "$KIT" drag $(at 8 37) 80; sleep 0.3
 check "drag selects" "$("$KIT" selected test-doc.txt | cut -c 1-5)" "ALPHA"
-read -r X0 Y0 <<< "$(grep geometry "$LOG" | tail -1 | sed -E 's/.*window=([-0-9]+),([-0-9]+).*/\1 \2/')"
+F0=$("$KIT" frame test-doc.txt)
 "$KIT" drag $(at 300 12) 120; sleep 0.8
-read -r X1 Y1 <<< "$(grep geometry "$LOG" | tail -1 | sed -E 's/.*window=([-0-9]+),([-0-9]+).*/\1 \2/')"
-check "title bar doesn't move it" "$X1,$Y1" "$X0,$Y0"
+check "title bar doesn't move it" "$("$KIT" frame test-doc.txt)" "$F0"
 "$KIT" scroll $(at 300 300) -40 40; sleep 0.5
 [ "$("$KIT" visible test-doc.txt)" -gt 0 ] && ok "scrolls" || bad "scrolls"
-rex send-key -b "$PANE" ctrl+q; sleep 1
-osascript -e 'tell application "TextEdit" to close (every document whose name is "test-doc.txt") saving no' >/dev/null 2>&1
+rex send-key -b "$PANE" ctrl+q; sleep 1.5
+
+echo "After the pane closes"
+check "Rex is the active app" "$("$KIT" front)" "Rex"
+check "cmd+tab is on" "$("$KIT" hotkeys)" "on"
+check "no private display left" "$("$KIT" displays)" "$DISPLAYS0"
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -4,6 +4,9 @@ import PackageDescription
 let package = Package(
     name: "terminal-app",
     platforms: [.macOS(.v15)],
+    products: [
+        .executable(name: "terminal-app", targets: ["terminal-app"]),
+    ],
     targets: [
         .target(name: "CGVirtualDisplayPrivate", path: "Sources/CGVirtualDisplayPrivate"),
         .executableTarget(

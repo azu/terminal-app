@@ -82,6 +82,22 @@ case "visible": // first visible character in TextEdit's window titled TITLE
         var r = CFRange(); if let v = attr(e, kAXVisibleCharacterRangeAttribute) { AXValueGetValue(v as! AXValue, .cfRange, &r) }
         print(r.location); break
     }
+case "frame":  // frame TITLE: X Y W H of the on-screen window whose title contains TITLE
+    let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    if let i = infos.first(where: { ($0[kCGWindowName as String] as? String)?.contains(args[1]) == true && ($0[kCGWindowLayer as String] as? Int) == 0 }),
+       let r = CGRect(dictionaryRepresentation: i[kCGWindowBounds as String] as! CFDictionary) {
+        print(Int(r.minX), Int(r.minY), Int(r.width), Int(r.height))
+    }
+case "displays": // how many of terminal-app's private displays are online
+    var ids = [CGDirectDisplayID](repeating: 0, count: 32); var n: UInt32 = 0
+    CGGetOnlineDisplayList(32, &ids, &n)
+    print(ids.prefix(Int(n)).filter { CGDisplayVendorNumber($0) == 0x3758 }.count)
+case "front":  // the frontmost app's name
+    print(NSWorkspace.shared.frontmostApplication?.localizedName ?? "")
+case "hotkeys": // whether cmd+tab (symbolic hot keys 1, 2) is on
+    let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    typealias IsFn = @convention(c) (Int32) -> Bool
+    if let s = dlsym(h, "SLSIsSymbolicHotKeyEnabled") { let f = unsafeBitCast(s, to: IsFn.self); print(f(1) && f(2) ? "on" : "off") }
 case "rex":    // Rex's main window: X Y W H
     let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
     let r = infos.filter { ($0[kCGWindowOwnerName as String] as? String) == "Rex" && ($0[kCGWindowLayer as String] as? Int) == 0 }

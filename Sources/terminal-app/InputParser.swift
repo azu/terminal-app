@@ -1,11 +1,10 @@
 import Foundation
 
-/// What the pane's terminal tells us. Everything else typed into the pane is ignored:
-/// while the pane has focus, the app is the active app and gets the real keyboard.
+/// Events parsed from the pane's terminal stdin (ctrl+q, focus ?1004, SGR pixel mouse ?1003/?1016).
 enum InputEvent {
-    case quit                                         // ctrl+q
-    case focus(Bool)                                  // CSI I / CSI O (?1004)
-    case mouse(cb: Int, x: Int, y: Int, pressed: Bool) // SGR, pixel coordinates (?1016)
+    case quit
+    case focus(Bool)
+    case mouse(cb: Int, x: Int, y: Int, pressed: Bool)
 }
 
 final class InputParser {
@@ -25,9 +24,9 @@ final class InputParser {
             guard j < buf.count else { break }
             let params = String(decoding: buf[(i + 2)..<j], as: UTF8.self)
             switch buf[j] {
-            case 0x49 where params.isEmpty: out.append(.focus(true))   // I
-            case 0x4f where params.isEmpty: out.append(.focus(false))  // O
-            case 0x4d, 0x6d:                                           // M, m
+            case 0x49 where params.isEmpty: out.append(.focus(true))
+            case 0x4f where params.isEmpty: out.append(.focus(false))
+            case 0x4d, 0x6d:
                 let n = params.dropFirst().split(separator: ";").compactMap { Int($0) }
                 if params.hasPrefix("<"), n.count == 3 {
                     out.append(.mouse(cb: n[0], x: n[1] - 1, y: n[2] - 1, pressed: buf[j] == 0x4d))

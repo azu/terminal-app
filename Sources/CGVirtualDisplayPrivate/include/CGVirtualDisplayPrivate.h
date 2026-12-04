@@ -1,6 +1,7 @@
-// Private CoreGraphics virtual display API (as used by DeskPad / BetterDisplay).
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <stdint.h>
+#include <stddef.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -40,7 +41,37 @@ NS_ASSUME_NONNULL_BEGIN
 
 NS_ASSUME_NONNULL_END
 
-/// shm_open is variadic and unavailable in Swift: create (O_EXCL) a POSIX shared memory
-/// object of `size` bytes and map it. Returns NULL on failure.
-void *tapp_shm_create(const char *name, size_t size);
-void tapp_shm_unmap(void *addr, size_t size);
+typedef struct {
+    int32_t x0;
+    int32_t y0;
+    int32_t x1;
+    int32_t y1;
+    int32_t dirty;
+} tapp_dirty_box_t;
+
+/// ARM64 NEON 64-byte SIMD tight dirty bounding-box detector within [rx0, rx1) x [ry0, ry1).
+/// Compares two 32-bit BGRA buffers directly with zero copies.
+tapp_dirty_box_t tapp_find_dirty_box(
+    const uint8_t * _Nonnull src, size_t src_bpr,
+    const uint8_t * _Nonnull prev, size_t prev_bpr,
+    int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1
+);
+
+/// ARM64 NEON 64-byte SIMD BGRA -> packed RGBA swizzle.
+/// When `fill_corners` is non-zero, transparent rounded-corner cutouts (alpha < 255) are
+/// alpha-composited over the window's own top/bottom edge color so terminal background never bleeds through.
+void tapp_swizzle_bgra_rgba(
+    const uint8_t * _Nonnull src, size_t src_bpr,
+    uint8_t * _Nonnull dst, size_t dst_bpr,
+    int32_t width, int32_t height,
+    int32_t fill_corners,
+    uint32_t fill_rgba
+);
+
+/// Creates and pre-faults a persistent mmap'd file for zero-syscall Kitty `t=f` transfers.
+void * _Nullable tapp_ring_map(const char * _Nonnull path, size_t size);
+void tapp_ring_unmap(void * _Nonnull addr, size_t size, const char * _Nullable unlink_path);
+
+/// Fallback POSIX shared memory (`t=s`) helpers.
+void * _Nullable tapp_shm_create(const char * _Nonnull name, size_t size);
+void tapp_shm_unmap(void * _Nonnull addr, size_t size);
