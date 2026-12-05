@@ -37,6 +37,8 @@ PLAN.md
 *.mov
 *.mp4
 *.log
+!/assets/*.jpg
+!/assets/*.mp4
 
 # Secrets
 .env

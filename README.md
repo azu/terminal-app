@@ -3,6 +3,8 @@
 Run a native macOS app inside a terminal pane (Rex, Ghostty, kitty), as if the pane were its
 own little machine. Swift, no Electron.
 
+[![Demo: Calculator, an agent and TextEdit, each in a Rex terminal pane (53 s, click to play)](assets/demo.jpg)](assets/demo.mp4)
+
 **Status: release candidate.** It works day to day; the known problems (see [Limits](#limits))
 get fixed before 0.1.0.
 
