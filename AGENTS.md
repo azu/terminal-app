@@ -45,7 +45,9 @@ publishes it with its SHA-256, and updates frkcn/homebrew-tap once the repo is p
   The callback decides from cached geometry; the rest runs on the delivery queue.
 - **Display identities:** every new (vendor, product, serial) gets a permanent ColorSync
   profile in /Library/ColorSync/Profiles/Displays. Hundreds of them pinned ColorSync at 100%
-  CPU and made the WindowServer crawl (a frozen Mac). Use the fixed pool; `doctor` finds
+  CPU and made the WindowServer crawl (a frozen Mac). Even a few new ones can set ColorSync
+  off for good (until it's restarted): six made while display setup kept failing did. Use the
+  pool (`VirtualDisplay.Slot`); never take a new identity for a retry. `doctor` finds
   leftovers from older versions.
 - **Display modes:** once a process has read display modes, it never sees later displays'
   modes; the mode is set by a fresh process (`--configure-display`). `CGDisplayPixelsWide`

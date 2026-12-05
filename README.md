@@ -36,9 +36,9 @@ the keyboard, cmd-shortcuts. `terminal-app doctor` checks permissions and leftov
    is on and at its scale (Retina or not) and refresh rate (60/120 Hz), at the far corner of
    the display arrangement. A pane that's resized or zoomed is a crop of it, so it never
    has to be replaced. It exists only while the pane runs.
-   - Displays reuse a fixed pool of identities ("Terminal Pane 1…32"): macOS keeps a colour
-     profile for every display it has seen, and hundreds of them keep ColorSync, and with it
-     the WindowServer, busy.
+   - Displays reuse a small pool of identities ("Terminal Pane 1…8", the lowest free one, and a
+     retry keeps its own): macOS keeps a colour profile for every display it has seen, and new
+     ones keep ColorSync, and with it the WindowServer, busy.
    - Its mode is set by a fresh process of ours (`--configure-display`): once a process has
      read display modes, it never sees the modes of displays added later.
 2. **The pane is the window.** The window fills the pane (fixed-size windows like
