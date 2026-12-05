@@ -18,7 +18,9 @@ swiftc -O -o "$KIT" scripts/testkit.swift || exit 2
 printf 'ALPHA BRAVO CHARLIE DELTA\n' > "$DOC"; for i in $(seq 1 300); do echo "line $i of a long document" >> "$DOC"; done
 DISPLAYS0=$("$KIT" displays)
 # A busy ColorSync makes every WindowServer call slow (tens of ms): results would mean nothing.
-"$BIN" doctor 2>/dev/null | grep -A2 'ColorSync is using' && { echo "fix that first (FORCE=1 runs anyway)"; [ -n "${FORCE:-}" ] || exit 2; }
+# (Busy for a moment after a display comes or goes is normal: only a lasting load counts.)
+busy=0; for _ in 1 2 3; do "$BIN" doctor 2>/dev/null | grep -q 'ColorSync is using' && busy=$((busy + 1)); sleep 2; done
+[ "$busy" = 3 ] && { "$BIN" doctor | grep -A2 'ColorSync is using'; echo "fix that first (FORCE=1 runs anyway)"; [ -n "${FORCE:-}" ] || exit 2; }
 
 PANE=$(rex split -b "$REX_BLOCK" --focus=false)              # the app's pane
 OTHER=$(rex split -b "$PANE" --split=below --focus=false)    # a plain shell next to it

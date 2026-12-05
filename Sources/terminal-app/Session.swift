@@ -114,8 +114,10 @@ final class Session: @unchecked Sendable {
             if target.ax != nil { target.setPosition(offDesktop) }
         }
         NSRunningApplication(processIdentifier: target.pid)?.unhide()
-        for _ in 0..<60 where target.ax == nil {
-            usleep(25_000)
+        // A just-launched app can take seconds to answer Accessibility (a busy Mac, after login).
+        let axDeadline = Date().addingTimeInterval(8)
+        while target.ax == nil, Date() < axDeadline {
+            usleep(50_000)
             target.refreshAX()
         }
         guard target.ax != nil else { throw AppError("\(appName)'s window can't be controlled through Accessibility") }
