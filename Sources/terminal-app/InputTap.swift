@@ -107,6 +107,9 @@ final class InputTap: @unchecked Sendable {
     private let pendingHover = OSAllocatedUnfairLock<CGPoint?>(initialState: nil)
     /// When a left press was let through because the pane's place wasn't known.
     private let missedPress = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
+    /// An open gesture (button, since when), for the watch on lost releases; the tap's run loop.
+    private let openGesture = OSAllocatedUnfairLock<(button: Int64, since: TimeInterval)?>(initialState: nil)
+    private var tapRunLoop: CFRunLoop?
 
     // Input queue only (calibration).
     private var lastSampleOffset: CGPoint?
@@ -304,7 +307,7 @@ final class InputTap: @unchecked Sendable {
         registerFocusCoordination()
         let timer = DispatchSource.makeTimerSource(queue: refresher)
         timer.schedule(deadline: .now(), repeating: 0.1)
-        timer.setEventHandler { [weak self] in self?.refreshGeometry() }
+        timer.setEventHandler { [weak self] in self?.refreshGeometry(); self?.watchForLostRelease() }
         timer.resume()
         refreshTimer = timer
 
@@ -338,6 +341,7 @@ final class InputTap: @unchecked Sendable {
                 return
             }
             self.tap = tap
+            tapRunLoop = CFRunLoopGetCurrent()
             CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
             CFRunLoopRun()
@@ -372,9 +376,12 @@ final class InputTap: @unchecked Sendable {
         let isDown = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
         if debugInput, isDown { log("tap press at \(Int(e.location.x)),\(Int(e.location.y)) focused=\(state.withLock { $0.paneFocused })") }
 
+        if isDown { endLostGesture(at: e.location) }
         if !isDown {
+            if debugInput { log("tap release at \(Int(e.location.x)),\(Int(e.location.y)) gesture=\(gesture.map { "\($0.number) button \($0.button)" } ?? "none") button \(button)") }
             guard let g = gesture, g.button == button else { return pass(e) }
             gesture = nil
+            openGesture.withLock { $0 = nil }
             forward(e, g, ending: true)
             return g.hostSawPress ? pass(e) : nil
         }
@@ -406,6 +413,7 @@ final class InputTap: @unchecked Sendable {
         let number = gestureNumber
         gesture = Gesture(button: button, hostOrigin: hit.hostOrigin, hostSawPress: !wasFocused,
                           offset: s.offset ?? .zero, layout: s.layout, number: number)
+        openGesture.withLock { $0 = (button, ProcessInfo.processInfo.systemUptime) }
 
         let mapped = mapPanePoint(paneX: hit.pane.x, paneY: hit.pane.y, paneSize: hit.size, content: s.layout.content)
         guard let ev = e.copy() else { return nil }
@@ -442,7 +450,7 @@ final class InputTap: @unchecked Sendable {
             delivery = Delivery(dest: dest.pid, window: dest.wid, windowOrigin: CGPoint(x: mapped.x - dest.winLoc.x, y: mapped.y - dest.winLoc.y), dropped: false,
                                 wantsText: isLeftDown, point: mapped)
             lastKeyTarget = (dest.pid, dest.wid)
-            if debugInput { log("click -> pid=\(dest.pid) wid=\(dest.wid) local=\(dest.winLoc)") }
+            if debugInput { log("click -> pid=\(dest.pid) wid=\(dest.wid) local=\(dest.winLoc) at \(mapped)") }
         }
         // A click that moves Rex's focus to this pane also goes to Rex (it highlights the pane).
         return wasFocused ? nil : pass(e)
@@ -585,18 +593,45 @@ final class InputTap: @unchecked Sendable {
         return nil
     }
 
+    /// The tap never saw a gesture's release (macOS doesn't promise every event reaches a tap):
+    /// sends the app one, or it stays in its drag loop, frozen (it handles nothing else, not even
+    /// AppleScript) until some later click.
+    private func endLostGesture(at p: CGPoint) {
+        guard let g = gesture else { return }
+        gesture = nil
+        openGesture.withLock { $0 = nil }
+        let type: CGEventType = g.button == 0 ? .leftMouseUp : g.button == 1 ? .rightMouseUp : .otherMouseUp
+        guard let up = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p,
+                               mouseButton: CGMouseButton(rawValue: UInt32(g.button)) ?? .left) else { return }
+        if debugInput { log("release missing for gesture \(g.number): sending one") }
+        forward(up, g, ending: true)
+    }
+
+    /// A gesture open a while with its button up (its release never reached the tap, and the
+    /// pointer hasn't moved since): ends it on the tap's thread, which owns gestures.
+    private func watchForLostRelease() {
+        guard let open = openGesture.withLock({ $0 }), ProcessInfo.processInfo.systemUptime - open.since > 0.25,
+              let button = CGMouseButton(rawValue: UInt32(open.button)),
+              !CGEventSource.buttonState(.hidSystemState, button: button), let rl = tapRunLoop else { return }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            self?.endLostGesture(at: CGEvent(source: nil)?.location ?? .zero)
+        }
+        CFRunLoopWakeUp(rl)
+    }
+
     /// Sends a drag or button-up of the current gesture where its press went.
     private func forward(_ e: CGEvent, _ g: Gesture, ending: Bool) {
         guard let ev = e.copy() else { return }
         let mapped = map(e.location, hostOrigin: g.hostOrigin, offset: g.offset, layout: g.layout)
         let number = g.number
         deliverQueue.async { [self] in
-            guard var d = delivery else { return }
+            guard var d = delivery else { if debugInput, ending { log("release dropped: no delivery for gesture \(number)") }; return }
             if ending { delivery = nil } else { d.dragged = true; delivery = d }
             guard !d.dropped else { return }
             if let fresh = Self.freshMouse(like: ev, at: mapped, number: number) {
                 SkyLight.postEvent(fresh, toPid: d.dest, windowID: d.window, windowLocation: CGPoint(x: mapped.x - d.windowOrigin.x, y: mapped.y - d.windowOrigin.y))
             }
+            if debugInput, ending { log("release -> pid=\(d.dest) wid=\(d.window) at \(mapped) dragged=\(d.dragged) from host \(ev.location)") }
             if ending, !d.dragged, d.wantsText {
                 // After AppKit has handled the click itself (it puts the old selection back).
                 let clicks = Int(ev.getIntegerValueField(.mouseEventClickState)), extend = ev.flags.contains(.maskShift), point = d.point
@@ -631,7 +666,8 @@ final class InputTap: @unchecked Sendable {
     /// Hover: tooltips and hover highlights. Moves are coalesced (only the newest is sent) and the
     /// real event always continues to the host.
     private func handleHover(_ e: CGEvent) -> Unmanaged<CGEvent>? {
-        guard gesture == nil else { return pass(e) }
+        // A plain move means no button is down: a gesture still open lost its release.
+        endLostGesture(at: e.location)
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastHoverAt >= 0.016 else { return pass(e) }
         let s = state.withLock { $0 }

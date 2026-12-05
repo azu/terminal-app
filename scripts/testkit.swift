@@ -3,8 +3,11 @@ import AppKit
 
 let args = Array(CommandLine.arguments.dropFirst())
 func num(_ i: Int) -> Double { Double(args[i])! }
+// Events need the HID state source: from no source, a release is sometimes lost, and the system
+// keeps the button (or a modifier) held down until the next real press.
+let hid = CGEventSource(stateID: .hidSystemState)
 func post(_ type: CGEventType, _ p: CGPoint, clicks: Int64 = 1) {
-    let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left)!
+    let e = CGEvent(mouseEventSource: hid, mouseType: type, mouseCursorPosition: p, mouseButton: .left)!
     e.setIntegerValueField(.mouseEventClickState, value: clicks)
     e.post(tap: .cghidEventTap)
 }
@@ -32,18 +35,19 @@ case "click":  // click X Y
     let p = CGPoint(x: num(1), y: num(2))
     post(.mouseMoved, p); usleep(30_000)
     post(.leftMouseDown, p); usleep(40_000)
-    post(.leftMouseUp, p)
+    post(.leftMouseUp, p); usleep(50_000)
 case "drag":   // drag X Y DX: press, move right DX in steps, release
     let p = CGPoint(x: num(1), y: num(2)), dx = num(3)
     post(.mouseMoved, p); usleep(30_000)
     post(.leftMouseDown, p); usleep(60_000)
     for i in 1...10 { post(.leftMouseDragged, CGPoint(x: p.x + dx * Double(i) / 10, y: p.y)); usleep(20_000) }
-    post(.leftMouseUp, CGPoint(x: p.x + dx, y: p.y))
+    usleep(30_000)
+    post(.leftMouseUp, CGPoint(x: p.x + dx, y: p.y)); usleep(50_000)   // an event posted just before exit can be lost
 case "scroll": // scroll X Y DY N
     let p = CGPoint(x: num(1), y: num(2))
     post(.mouseMoved, p)
     for _ in 0..<Int(num(4)) {
-        let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(num(3)), wheel2: 0, wheel3: 0)!
+        let e = CGEvent(scrollWheelEvent2Source: hid, units: .pixel, wheelCount: 1, wheel1: Int32(num(3)), wheel2: 0, wheel3: 0)!
         e.location = p; e.post(tap: .cghidEventTap); usleep(16_000)
     }
 case "key":    // key CODE [cmd] [shift] [ctrl] [alt]: press and release a key, with real modifier presses
@@ -58,13 +62,30 @@ case "key":    // key CODE [cmd] [shift] [ctrl] [alt]: press and release a key, 
         e.flags = flags; e.post(tap: .cghidEventTap); usleep(30_000)
     }
     for m in held.reversed() { flags.remove(m.2); flagsEvent(m.1, false) }
-case "release": // let go of every modifier (a lost key-up leaves one held system-wide)
-    let src = CGEventSource(stateID: .hidSystemState)
-    for (key, flag) in [(56, CGEventFlags.maskShift), (60, .maskShift), (55, .maskCommand), (54, .maskCommand), (58, .maskAlternate), (61, .maskAlternate), (59, .maskControl), (62, .maskControl)] as [(CGKeyCode, CGEventFlags)] {
-        let d = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true)!; d.type = .flagsChanged; d.flags = [flag, CGEventFlags(rawValue: 0x100)]; d.post(tap: .cghidEventTap); usleep(10_000)
-        let u = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false)!; u.type = .flagsChanged; u.flags = CGEventFlags(rawValue: 0x100); u.post(tap: .cghidEventTap); usleep(10_000)
+case "release": // let go of every modifier and button the system thinks is held (a lost key-up
+                // or button-up leaves it held system-wide). Only touches what's held. What
+                // takes: a press and a release, a plain key-up, at the HID and the session level.
+    let held = CGEventSource.flagsState(.hidSystemState)
+    let keys: [(CGKeyCode, CGEventFlags)] = [(56, .maskShift), (60, .maskShift), (59, .maskControl), (62, .maskControl), (58, .maskAlternate), (61, .maskAlternate), (55, .maskCommand), (54, .maskCommand)]
+    for tap in [CGEventTapLocation.cghidEventTap, .cgSessionEventTap] {
+        for (key, flag) in keys where held.contains(flag) {
+            let src = CGEventSource(stateID: .hidSystemState)
+            let d = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true)!; d.type = .flagsChanged; d.flags = [flag]; d.post(tap: tap); usleep(30_000)
+            let u = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false)!; u.type = .flagsChanged; u.flags = CGEventFlags(rawValue: 0x100); u.post(tap: tap); usleep(30_000)
+            let k = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false)!; k.flags = CGEventFlags(rawValue: 0x100); k.post(tap: tap); usleep(30_000)
+        }
     }
-    print("released")   // (this process's own flags state lags: check from another one)
+    for (type, button) in [(CGEventType.leftMouseUp, CGMouseButton.left), (.rightMouseUp, .right)] where CGEventSource.buttonState(.hidSystemState, button: button) {
+        let p = CGEvent(source: nil)?.location ?? .zero
+        CGEvent(mouseEventSource: hid, mouseType: type, mouseCursorPosition: p, mouseButton: button)?.post(tap: .cghidEventTap); usleep(20_000)
+    }
+    usleep(50_000)
+    print("released")
+case "held":   // modifiers and buttons the system thinks are held ("none" when clean)
+    let f = CGEventSource.flagsState(.hidSystemState)
+    var h = [("shift", CGEventFlags.maskShift), ("ctrl", .maskControl), ("alt", .maskAlternate), ("cmd", .maskCommand)].filter { f.contains($0.1) }.map { $0.0 }
+    if CGEventSource.buttonState(.hidSystemState, button: .left) { h.append("left button") }
+    print(h.isEmpty ? "none" : h.joined(separator: " "))
 case "switcher": // hold cmd, press tab: prints "shown" if the app switcher appears
     func dockWindows() -> Set<Int> {
         Set((CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
@@ -121,6 +142,7 @@ case "rex":    // Rex's main window: X Y W H
         .compactMap { CGRect(dictionaryRepresentation: $0[kCGWindowBounds as String] as! CFDictionary) }
         .max { $0.width * $0.height < $1.width * $1.height }
     if let r { print(Int(r.minX), Int(r.minY), Int(r.width), Int(r.height)) }
+case "noop": break
 default:
     print("usage: testkit move|click|drag|scroll|calc|selected|visible|rex ...")
 }

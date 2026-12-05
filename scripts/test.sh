@@ -128,6 +128,7 @@ check "click after unzoom" "$(calc)" "2"
 answers Calculator && ok "Calculator still answers AppleScript" || bad "Calculator still answers AppleScript"
 osa 'quit app "Calculator"'
 
+"$KIT" release >/dev/null   # nothing held from the steps before (a ctrl-click is a right click)
 echo "TextEdit: select, title bar, scroll"
 open -g -a TextEdit "$DOC"; sleep 1
 start open --window test-doc.txt TextEdit && ok "starts" || bad "starts"
