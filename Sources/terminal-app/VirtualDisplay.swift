@@ -28,6 +28,12 @@ final class VirtualDisplay {
         desc.productID = 0x7466
         desc.vendorID = 0x3758
         desc.serialNum = slot
+        // sRGB primaries and D65 white (CIE xy), what the capture asks for: left at (0, 0), ColorSync
+        // has to make up a profile for a display with no colours.
+        desc.whitePoint = CGPoint(x: 0.3127, y: 0.3290)
+        desc.redPrimary = CGPoint(x: 0.64, y: 0.33)
+        desc.greenPrimary = CGPoint(x: 0.30, y: 0.60)
+        desc.bluePrimary = CGPoint(x: 0.15, y: 0.06)
         desc.terminationHandler = { _, _ in log("virtual display terminated") }
         guard let d = CGVirtualDisplay(descriptor: desc) else { return nil }
         display = d
@@ -74,11 +80,20 @@ final class VirtualDisplay {
             where CGDisplayVendorNumber(id) == 0x3758 && CGDisplayModelNumber(id) == 0x7466 {
             used.insert(CGDisplaySerialNumber(id))
         }
+        // Online displays alone race: two panes starting together would both take the first free
+        // slot. Each slot is also held by a lock file for the life of the process (the kernel lets
+        // go of it when the process ends, even if it crashes).
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/terminal-app")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         for slot: UInt32 in 1...32 where !used.contains(slot) {
-            return slot
+            let fd = open(dir.appendingPathComponent("display-\(slot).lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            if fd < 0 { return slot }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { slotLocks.append(fd); return slot }
+            close(fd)
         }
         return 1
     }
+    private static var slotLocks: [Int32] = []
 
     /// Configures display mode (preferring target refresh rate, falling back to 60Hz) and places it at the far corner.
     static func configure(_ id: CGDirectDisplayID, width w: Int, height h: Int, scale: Int, refreshRate hz: Int) -> Bool {

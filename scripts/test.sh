@@ -28,6 +28,7 @@ cleanup() {
   rex block close "$PANE" "$OTHER" >/dev/null 2>&1
   osascript -e 'quit app "Calculator"' >/dev/null 2>&1
   osascript -e 'tell application "TextEdit" to close (every document whose name is "test-doc.txt") saving no' >/dev/null 2>&1
+  "$KIT" release >/dev/null
 }
 trap cleanup EXIT
 

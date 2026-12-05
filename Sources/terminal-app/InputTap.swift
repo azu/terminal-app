@@ -49,6 +49,12 @@ final class InputTap: @unchecked Sendable {
         let hostOrigin: CGPoint
         /// The press also went to the host (to focus the pane), so its release does too.
         let hostSawPress: Bool
+        /// Where the pane was at the press: a drag and its release map the same way even if the
+        /// pane's place is re-learnt meanwhile (a dropped release leaves the app holding the button).
+        let offset: CGPoint
+        let layout: Layout
+        /// AppKit pairs a press with its drags and release by event number.
+        let number: Int64
     }
 
     /// Where a gesture's events go (delivery queue).
@@ -57,8 +63,8 @@ final class InputTap: @unchecked Sendable {
         let window: CGWindowID
         let windowOrigin: CGPoint
         let dropped: Bool
-        /// A text element under the press (see `placeCaret`), and where.
-        var text: AXUIElement? = nil
+        /// A left press, maybe on text (see `placeCaret`), and where.
+        var wantsText = false
         var point = CGPoint.zero
         var dragged = false
     }
@@ -86,6 +92,7 @@ final class InputTap: @unchecked Sendable {
 
     // Tap thread only.
     private var gesture: Gesture?
+    private var gestureNumber: Int64 = 0
     private var lastHoverAt: TimeInterval = 0
 
     // Delivery queue only.
@@ -190,11 +197,15 @@ final class InputTap: @unchecked Sendable {
         broadcastFocusClaim()
     }
 
+    /// Off the tap's thread: a file write can stall, and a slow tap is switched off.
     private func broadcastFocusClaim() {
-        try? FileManager.default.createDirectory(at: Self.activePaneFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? "\(getpid())".write(to: Self.activePaneFile, atomically: true, encoding: .utf8)
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFNotificationName(Self.focusNotification), nil, nil, true)
+        focusQueue.async {
+            try? FileManager.default.createDirectory(at: Self.activePaneFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? "\(getpid())".write(to: Self.activePaneFile, atomically: true, encoding: .utf8)
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFNotificationName(Self.focusNotification), nil, nil, true)
+        }
     }
+    private let focusQueue = DispatchQueue(label: "terminal-app.focus-claim")
 
     private func handleExternalFocusClaim() {
         guard let text = try? String(contentsOf: Self.activePaneFile, encoding: .utf8),
@@ -364,7 +375,7 @@ final class InputTap: @unchecked Sendable {
         if !isDown {
             guard let g = gesture, g.button == button else { return pass(e) }
             gesture = nil
-            forward(e, hostOrigin: g.hostOrigin, ending: true)
+            forward(e, g, ending: true)
             return g.hostSawPress ? pass(e) : nil
         }
 
@@ -391,7 +402,10 @@ final class InputTap: @unchecked Sendable {
         }
         if !wasFocused { broadcastFocusClaim() }
         DispatchQueue.main.async(execute: onPress)
-        gesture = Gesture(button: button, hostOrigin: hit.hostOrigin, hostSawPress: !wasFocused)
+        gestureNumber += 1
+        let number = gestureNumber
+        gesture = Gesture(button: button, hostOrigin: hit.hostOrigin, hostSawPress: !wasFocused,
+                          offset: s.offset ?? .zero, layout: s.layout, number: number)
 
         let mapped = mapPanePoint(paneX: hit.pane.x, paneY: hit.pane.y, paneSize: hit.size, content: s.layout.content)
         guard let ev = e.copy() else { return nil }
@@ -421,11 +435,12 @@ final class InputTap: @unchecked Sendable {
                 SkyLight.silentActivate(pid: dest.pid, windowID: dest.wid)
             }
             SkyLight.markActive(pid: dest.pid, windowID: dest.wid)
-            if let fresh = Self.freshMouse(like: ev, at: mapped) {
+            if let fresh = Self.freshMouse(like: ev, at: mapped, number: number) {
                 SkyLight.postEvent(fresh, toPid: dest.pid, windowID: dest.wid, windowLocation: dest.winLoc)
             }
+            // Nothing slow here: the release is queued behind this.
             delivery = Delivery(dest: dest.pid, window: dest.wid, windowOrigin: CGPoint(x: mapped.x - dest.winLoc.x, y: mapped.y - dest.winLoc.y), dropped: false,
-                                text: isLeftDown ? textElement(at: mapped, pid: dest.pid) : nil, point: mapped)
+                                wantsText: isLeftDown, point: mapped)
             lastKeyTarget = (dest.pid, dest.wid)
             if debugInput { log("click -> pid=\(dest.pid) wid=\(dest.wid) local=\(dest.winLoc)") }
         }
@@ -465,13 +480,18 @@ final class InputTap: @unchecked Sendable {
 
     /// A fresh mouse event like `e` (type, button, click count, modifiers, pressure) at `p`:
     /// a copy of the real event carries the terminal's routing fields, and the app drops some.
-    private static func freshMouse(like e: CGEvent, at p: CGPoint) -> CGEvent? {
+    private static func freshMouse(like e: CGEvent, at p: CGPoint, number: Int64) -> CGEvent? {
         let button = CGMouseButton(rawValue: UInt32(e.getIntegerValueField(.mouseEventButtonNumber))) ?? .left
         guard let n = CGEvent(mouseEventSource: nil, mouseType: e.type, mouseCursorPosition: p, mouseButton: button) else { return nil }
+        let isUp = e.type == .leftMouseUp || e.type == .rightMouseUp || e.type == .otherMouseUp
+        let isDrag = e.type == .leftMouseDragged || e.type == .rightMouseDragged || e.type == .otherMouseDragged
+        n.setIntegerValueField(.mouseEventNumber, value: number)
         n.setIntegerValueField(.mouseEventClickState, value: e.getIntegerValueField(.mouseEventClickState))
-        n.setDoubleValueField(.mouseEventPressure, value: e.getDoubleValueField(.mouseEventPressure))
-        n.setIntegerValueField(.mouseEventDeltaX, value: e.getIntegerValueField(.mouseEventDeltaX))
-        n.setIntegerValueField(.mouseEventDeltaY, value: e.getIntegerValueField(.mouseEventDeltaY))
+        let pressure = e.getDoubleValueField(.mouseEventPressure)
+        n.setDoubleValueField(.mouseEventPressure, value: isUp ? 0 : (pressure > 0 ? pressure : 1))
+        // Only drags move: a press or release with a delta reads as the start of a window drag.
+        n.setIntegerValueField(.mouseEventDeltaX, value: isDrag ? e.getIntegerValueField(.mouseEventDeltaX) : 0)
+        n.setIntegerValueField(.mouseEventDeltaY, value: isDrag ? e.getIntegerValueField(.mouseEventDeltaY) : 0)
         n.flags = e.flags
         return n
     }
@@ -561,26 +581,28 @@ final class InputTap: @unchecked Sendable {
 
     private func handleDrag(_ e: CGEvent) -> Unmanaged<CGEvent>? {
         guard let g = gesture else { return pass(e) }
-        forward(e, hostOrigin: g.hostOrigin, ending: false)
+        forward(e, g, ending: false)
         return nil
     }
 
     /// Sends a drag or button-up of the current gesture where its press went.
-    private func forward(_ e: CGEvent, hostOrigin: CGPoint, ending: Bool) {
-        let s = state.withLock { $0 }
-        guard let off = s.offset, let ev = e.copy() else { return }
-        let mapped = map(e.location, hostOrigin: hostOrigin, offset: off, layout: s.layout)
+    private func forward(_ e: CGEvent, _ g: Gesture, ending: Bool) {
+        guard let ev = e.copy() else { return }
+        let mapped = map(e.location, hostOrigin: g.hostOrigin, offset: g.offset, layout: g.layout)
+        let number = g.number
         deliverQueue.async { [self] in
             guard var d = delivery else { return }
             if ending { delivery = nil } else { d.dragged = true; delivery = d }
             guard !d.dropped else { return }
-            if let fresh = Self.freshMouse(like: ev, at: mapped) {
+            if let fresh = Self.freshMouse(like: ev, at: mapped, number: number) {
                 SkyLight.postEvent(fresh, toPid: d.dest, windowID: d.window, windowLocation: CGPoint(x: mapped.x - d.windowOrigin.x, y: mapped.y - d.windowOrigin.y))
             }
-            if ending, !d.dragged, let text = d.text {
+            if ending, !d.dragged, d.wantsText {
                 // After AppKit has handled the click itself (it puts the old selection back).
                 let clicks = Int(ev.getIntegerValueField(.mouseEventClickState)), extend = ev.flags.contains(.maskShift), point = d.point
+                let pid = d.dest
                 deliverQueue.asyncAfter(deadline: .now() + 0.08) { [self] in
+                    guard let text = textElement(at: point, pid: pid) else { return }
                     placeCaret(in: text, at: point, clicks: clicks, extend: extend)
                 }
             }
