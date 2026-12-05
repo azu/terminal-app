@@ -106,6 +106,12 @@ The terminal's: for Rex, **Rex Server** needs Screen Recording and Accessibility
 - The menu bar shows the terminal's menus, not the app's (its shortcuts work).
 - Input methods that compose text in a separate window (Japanese, Chinese) are untested.
 - The private display shows in System Settings > Displays while a pane is open.
+- **Each pane slows macOS down a little, until you restart.** Every private display that's
+  created leaves macOS asking ColorSync for display information a bit more often (about 25
+  more requests a minute per pane opened since startup), even after the pane closes. After
+  dozens of panes, ColorSync can use 40% CPU or more and the WindowServer gets slow: clicks
+  arrive late, panes take longer to start. A restart clears it. `terminal-app doctor` warns
+  when ColorSync is busy.
 
 ## Testing
 
@@ -125,3 +131,7 @@ TERMINAL_APP_DEBUG=1 terminal-app open Calculator   # clicks, latency, layout, r
 tail -f ~/Library/Logs/terminal-app.log
 terminal-app doctor
 ```
+
+## License
+
+MIT: see [LICENSE](LICENSE).
