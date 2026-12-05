@@ -50,6 +50,20 @@ publishes it with its SHA-256, and updates frkcn/homebrew-tap once the repo is p
 - **Display modes:** once a process has read display modes, it never sees later displays'
   modes; the mode is set by a fresh process (`--configure-display`). `CGDisplayPixelsWide`
   reports points for HiDPI modes.
+- **Give apps fresh events, never copies of the terminal's.** A copy keeps the terminal's
+  routing fields (window under the pointer and more) and apps drop some of those clicks.
+  Re-send the local activation event (`SkyLight.markActive`) before every press: AppKit's
+  belief that it's active fades, and then a click counts as one into a background window.
+- **Text views and clicks:** the window is never really key, so AppKit ignores a plain click
+  in a text view (drags still work). The caret, word, line and shift-click selection are set
+  through Accessibility after the click (`InputTap.placeCaret`).
+- **Rex can have several windows**: the host window is the front-most on-screen one; a press
+  before the pane's place is known goes to Rex, which reports it, and it's replayed.
+- **The pane's keyboard state starts from Rex** (`focused_block_id` of the active window): a
+  pane started with `rex split --focus=false` doesn't have the keyboard.
+- **Modifier keys (flagsChanged) always go to the system too**, or cmd+tab misses cmd.
+- **Tests need an unlocked screen** (the front app is `loginwindow` when locked), and synthetic
+  modifier presses must be released with a key-up event or the system keeps them held.
 - **Never activate the app.** Activating it (as versions before the merge did) shelves the
   terminal in Stage Manager and needs hacks for cmd+tab and the terminal's shortcuts.
 - **Capture filter:** the display *excluding* other apps' windows. "Only the app's windows"

@@ -63,6 +63,9 @@ the keyboard, cmd-shortcuts. `terminal-app doctor` checks permissions and leftov
      WindowServer (under load a round trip can take 50–250 ms, and macOS switches off a tap
      that's slow to answer, letting events slip past). Finding which of the app's windows is
      under a click, title bar checks and posting happen in order on a delivery queue.
+   - Apps get fresh events (never copies of the terminal's, which carry its routing), and
+     are told again before every press that they're active. Text views get the caret, word
+     and line selection through Accessibility, since their window is never truly key.
    - Presses on the title bar and window edges, minimize and zoom are dropped (AppKit would
      drag the window off the pane); buttons, tabs and search fields in the title bar work.
    - The pane's place on screen is learnt from the terminal's mouse reports (SGR pixels,
