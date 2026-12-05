@@ -62,6 +62,10 @@ publishes it with its SHA-256, and updates frkcn/homebrew-tap once the repo is p
 - **The pane's keyboard state starts from Rex** (`focused_block_id` of the active window): a
   pane started with `rex split --focus=false` doesn't have the keyboard.
 - **Modifier keys (flagsChanged) always go to the system too**, or cmd+tab misses cmd.
+- **A degraded display system looks like a hang in our code.** With ColorSync stuck busy, a new
+  process's first display call (`CGMainDisplayID`, SkyLight's `initDisplayState`) has taken 20+ s
+  and WindowServer lookups 50-150 ms: panes don't start and tests fail at random. Check
+  `terminal-app doctor` first; the fix is a ColorSync restart (it prints the command) or a reboot.
 - **Tests need an unlocked screen** (the front app is `loginwindow` when locked), and synthetic
   modifier presses must be released with a key-up event or the system keeps them held.
 - **Never activate the app.** Activating it (as versions before the merge did) shelves the
