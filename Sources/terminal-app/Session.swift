@@ -416,14 +416,14 @@ final class Session: @unchecked Sendable {
     }
 
     private func layoutForTap() -> InputTap.Layout {
-        let f = target.frame(fresh: true), close = target.closeButtonFrame()
+        let close = target.closeButtonOffset()
         let cap = activeCaptureRect.width > 0 ? activeCaptureRect : contentRect
         let drawSz = activeDrawSize.width > 0 ? activeDrawSize : contentRect.size
         return InputTap.Layout(
             content: cap,
             paneSize: drawSz,
             window: expectedFrame,
-            closeButton: close.isNull ? close : close.offsetBy(dx: expectedFrame.minX - f.minX, dy: expectedFrame.minY - f.minY),
+            closeButton: close.isNull ? close : close.offsetBy(dx: expectedFrame.minX, dy: expectedFrame.minY),
             titleBand: target.titleBandHeight()
         )
     }

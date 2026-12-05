@@ -311,6 +311,14 @@ final class InputTap: @unchecked Sendable {
         timer.resume()
         refreshTimer = timer
 
+        // Wake the app's window now (it's told it's active and its window is key), not on the
+        // first press: AppKit spends that press making the window key, so a first drag selected
+        // nothing.
+        let wid = state.withLock { $0.targetWindow }
+        deliverQueue.async { [self] in
+            if awakeWindows.insert(wid).inserted { SkyLight.silentActivate(pid: targetPID, windowID: wid) }
+        }
+
         let t = Thread { [self] in
             var mask: CGEventMask = 0
             for type: CGEventType in [

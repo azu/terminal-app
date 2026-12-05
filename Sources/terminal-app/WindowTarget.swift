@@ -29,11 +29,15 @@ final class WindowTarget {
         originalOrigin = f.origin
     }
 
-    func closeButtonFrame() -> CGRect {
-        guard let ax else { return .null }
+    /// The close button's frame relative to the window's top-left (both read through
+    /// Accessibility: the window server's frame can lag behind a move, and mixing the two put
+    /// the "close button" over a key of the app after the pane was zoomed).
+    func closeButtonOffset() -> CGRect {
+        guard let ax, let win = axFrame(ax) else { return .null }
         var b: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ax, kAXCloseButtonAttribute as CFString, &b) == .success, let b else { return .null }
-        return axFrame(b as! AXUIElement) ?? .null
+        guard AXUIElementCopyAttributeValue(ax, kAXCloseButtonAttribute as CFString, &b) == .success, let b,
+              let r = axFrame(b as! AXUIElement) else { return .null }
+        return r.offsetBy(dx: -win.minX, dy: -win.minY)
     }
 
     func close() {
