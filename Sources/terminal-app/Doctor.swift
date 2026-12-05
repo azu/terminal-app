@@ -50,10 +50,11 @@ enum Doctor {
             let pattern = staleProfilePrefixes.map { "\"\($0)\"*.icc" }.joined(separator: " ")
             warn("\(stale.count) leftover display profiles in \(profilesDir) (from older versions); they keep ColorSync busy",
                  "remove them (needs your password), then restart ColorSync:\n" +
-                 "sudo sh -c 'cd \"\(profilesDir)\" && rm -f \(pattern) && killall colorsyncd colorsync.displayservices'")
+                 "sudo sh -c 'cd \"\(profilesDir)\" && rm -f \(pattern)' && \(restartColorSync)")
         }
         if let cpu = colorSyncCPU(), cpu > 25 {
-            warn(String(format: "ColorSync is using %.0f%% CPU", cpu), "usually leftover display profiles (above); a restart also calms it")
+            warn(String(format: "ColorSync is using %.0f%% CPU: the WindowServer is slow and clicks can be late or lost", cpu),
+                 "usually leftover display profiles (above), or ColorSync still busy with ones removed; restart it:\n\(restartColorSync)")
         }
 
         // Private displays with no terminal-app running (they go with their process, so this means one hung).
@@ -76,6 +77,9 @@ enum Doctor {
         print(problems == 0 ? "All good." : "\(problems) issue\(problems == 1 ? "" : "s").")
         return problems == 0 ? 0 : 1
     }
+
+    /// killall doesn't find these two (its process names are cut short); pkill -x does.
+    static let restartColorSync = "sudo pkill -x 'colorsyncd|colorsync.displayservices'"
 
     static func staleProfiles() -> [String] {
         let files = (try? FileManager.default.contentsOfDirectory(atPath: profilesDir)) ?? []
