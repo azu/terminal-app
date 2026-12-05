@@ -86,21 +86,31 @@ case "held":   // modifiers and buttons the system thinks are held ("none" when 
     var h = [("shift", CGEventFlags.maskShift), ("ctrl", .maskControl), ("alt", .maskAlternate), ("cmd", .maskCommand)].filter { f.contains($0.1) }.map { $0.0 }
     if CGEventSource.buttonState(.hidSystemState, button: .left) { h.append("left button") }
     print(h.isEmpty ? "none" : h.joined(separator: " "))
-case "switcher": // hold cmd, press tab: prints "shown" if the app switcher appears
+case "switcher": // hold cmd, press tab: prints "shown" if the app switcher appears (or the front
+                 // app changes when cmd is released). A synthetic cmd+tab is sometimes missed
+                 // with nothing in the way: a missed one changes nothing, so it's tried twice.
     func dockWindows() -> Set<Int> {
         Set((CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
             .filter { ($0[kCGWindowOwnerName as String] as? String) == "Dock" }.compactMap { $0[kCGWindowNumber as String] as? Int })
     }
-    let before = dockWindows()
     let src = CGEventSource(stateID: .hidSystemState)
     func cmd(_ down: Bool) { let e = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: down)!; e.type = .flagsChanged; e.flags = down ? .maskCommand : []; e.post(tap: .cghidEventTap) }
-    cmd(true); usleep(80_000)
-    for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: 48, keyDown: down)!; e.flags = .maskCommand; e.post(tap: .cghidEventTap); usleep(40_000) }
-    // It can take a while to appear (longer the first time): look until it does, up to 1.5 s.
-    var shown = false
-    for _ in 0..<30 where !shown { usleep(50_000); shown = !dockWindows().subtracting(before).isEmpty }
-    print(shown ? "shown" : "not shown")
-    cmd(false)
+    func attempt() -> Bool {
+        let before = dockWindows()
+        let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        cmd(true); usleep(250_000)
+        for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: 48, keyDown: down)!; e.flags = .maskCommand; e.post(tap: .cghidEventTap); usleep(60_000) }
+        var shown = false
+        for _ in 0..<30 where !shown { usleep(50_000); shown = !dockWindows().subtracting(before).isEmpty }
+        cmd(false)
+        for _ in 0..<20 where !shown {
+            usleep(50_000)
+            RunLoop.current.run(until: Date())   // NSWorkspace updates the front app on the run loop
+            shown = NSWorkspace.shared.frontmostApplication?.processIdentifier != frontBefore
+        }
+        return shown
+    }
+    print(attempt() || attempt() ? "shown" : "not shown")
 case "caret":  // caret TITLE: the selection (location length) in TextEdit's window titled TITLE
     for e in window("TextEdit", args[1]).map(all) ?? [] where (attr(e, kAXRoleAttribute) as? String) == kAXTextAreaRole {
         var r = CFRange(); if let v = attr(e, kAXSelectedTextRangeAttribute) { AXValueGetValue(v as! AXValue, .cfRange, &r) }
