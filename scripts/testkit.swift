@@ -96,8 +96,10 @@ case "switcher": // hold cmd, press tab: prints "shown" if the app switcher appe
     func cmd(_ down: Bool) { let e = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: down)!; e.type = .flagsChanged; e.flags = down ? .maskCommand : []; e.post(tap: .cghidEventTap) }
     cmd(true); usleep(80_000)
     for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: 48, keyDown: down)!; e.flags = .maskCommand; e.post(tap: .cghidEventTap); usleep(40_000) }
-    usleep(600_000)
-    print(dockWindows().subtracting(before).isEmpty ? "not shown" : "shown")
+    // It can take a while to appear (longer the first time): look until it does, up to 1.5 s.
+    var shown = false
+    for _ in 0..<30 where !shown { usleep(50_000); shown = !dockWindows().subtracting(before).isEmpty }
+    print(shown ? "shown" : "not shown")
     cmd(false)
 case "caret":  // caret TITLE: the selection (location length) in TextEdit's window titled TITLE
     for e in window("TextEdit", args[1]).map(all) ?? [] where (attr(e, kAXRoleAttribute) as? String) == kAXTextAreaRole {
