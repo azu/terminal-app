@@ -47,9 +47,9 @@ jobs:
             "dist/${{ steps.build.outputs.archive }}" "dist/${{ steps.build.outputs.archive }}.sha256"
 
       - name: Update the Homebrew formula
-        # Only once the repository is public (the formula downloads from it), and not for
-        # pre-releases (v0.2.0-rc.1).
-        if: ${{ !github.event.repository.private && !contains(github.ref_name, '-') }}
+        # Only once the repository is public (the formula downloads from it). Release
+        # candidates (v0.1.0-rc.3) are published too: they're what there is until 0.1.0.
+        if: ${{ !github.event.repository.private }}
         env:
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
           VERSION: ${{ steps.build.outputs.version }}

@@ -3,6 +3,9 @@
 Run a native macOS app inside a terminal pane (Rex, Ghostty, kitty), as if the pane were its
 own little machine. Swift, no Electron.
 
+**Status: release candidate.** It works day to day; the known problems (see [Limits](#limits))
+get fixed before 0.1.0.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/frkcn/terminal-app/main/scripts/install.sh | sh
 brew install frkcn/tap/terminal-app       # or with Homebrew

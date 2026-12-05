@@ -34,6 +34,10 @@ elif [ -n "${TERMINAL_APP_FROM_SOURCE:-}" ]; then
   build_from "$TMP/src"
 else
   BASE="${TERMINAL_APP_DOWNLOAD_URL:-https://github.com/$REPO/releases}"   # (tests point this elsewhere)
+  if [ -z "$VERSION" ] && [ -z "${TERMINAL_APP_DOWNLOAD_URL:-}" ] && ! curl -fsSLI "$BASE/latest/download/$ASSET" >/dev/null 2>&1; then
+    # No stable release yet, only release candidates (GitHub's "latest" skips them): the newest one.
+    VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" 2>/dev/null | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' | head -1)
+  fi
   if [ -n "$VERSION" ]; then URL="$BASE/download/v$VERSION"; else URL="$BASE/latest/download"; fi
   echo "Downloading terminal-app ${VERSION:-(latest)}..."
   if ! curl -fsSL "$URL/$ASSET" -o "$TMP/$ASSET" || ! curl -fsSL "$URL/$ASSET.sha256" -o "$TMP/$ASSET.sha256"; then
