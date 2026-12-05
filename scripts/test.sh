@@ -19,7 +19,12 @@ printf 'ALPHA BRAVO CHARLIE DELTA\n' > "$DOC"; for i in $(seq 1 300); do echo "l
 DISPLAYS0=$("$KIT" displays)
 # A slow WindowServer (a busy ColorSync, a loaded Mac) makes results mean nothing: measure what
 # matters, its hit-test latency (about 0.1 ms when healthy, tens of ms when not).
-read -r ws50 ws90 < <("$KIT" latency)
+# (best of three: a build just finished can cause a passing spike)
+for _ in 1 2 3; do
+  read -r ws50 ws90 < <("$KIT" latency)
+  awk -v a="$ws50" -v b="$ws90" 'BEGIN { exit !(a > 2 || b > 10) }' || break
+  sleep 2
+done
 if awk -v a="$ws50" -v b="$ws90" 'BEGIN { exit !(a > 2 || b > 10) }'; then
   echo "the WindowServer is slow (hit test p50 ${ws50} ms, p90 ${ws90} ms):"
   "$BIN" doctor | grep -E -A2 'issue' | head -8
