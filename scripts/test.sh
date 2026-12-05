@@ -23,11 +23,26 @@ DISPLAYS0=$("$KIT" displays)
 PANE=$(rex split -b "$REX_BLOCK" --focus=false)              # the app's pane
 OTHER=$(rex split -b "$PANE" --split=below --focus=false)    # a plain shell next to it
 sleep 2   # let their shells start
+# answers APP: the app still answers AppleScript (within 10 s; an app that stops handling
+# Apple events hangs every script that talks to it)
+answers() {
+  osascript -e "tell application \"$1\" to get name" >/dev/null 2>&1 & local p=$!
+  for _ in $(seq 1 100); do kill -0 $p 2>/dev/null || { wait $p; return; }; sleep 0.1; done
+  kill $p 2>/dev/null; return 1
+}
+# osa SCRIPT: run an AppleScript, giving up after 10 s
+osa() {
+  osascript -e "$1" >/dev/null 2>&1 & local p=$!
+  for _ in $(seq 1 100); do kill -0 $p 2>/dev/null || return 0; sleep 0.1; done
+  kill $p 2>/dev/null; return 1
+}
+# The display mustn't sleep mid-run (it can be set to sleep after a minute or two).
+caffeinate -d -i -w $$ &
 cleanup() {
   rex send-key -b "$PANE" ctrl+q >/dev/null 2>&1; sleep 1
   rex block close "$PANE" "$OTHER" >/dev/null 2>&1
-  osascript -e 'quit app "Calculator"' >/dev/null 2>&1
-  osascript -e 'tell application "TextEdit" to close (every document whose name is "test-doc.txt") saving no' >/dev/null 2>&1
+  osa 'quit app "Calculator"'
+  osa 'tell application "TextEdit" to close (every document whose name is "test-doc.txt") saving no'
   "$KIT" release >/dev/null
 }
 trap cleanup EXIT
@@ -64,7 +79,7 @@ at() { echo $((PX + WX + $1)) $((PY + WY + $2)); }
 calc() { "$KIT" calc | sed -E 's/.*\| //'; }
 
 echo "Calculator: mouse"
-osascript -e 'quit app "Calculator"' >/dev/null 2>&1; sleep 0.5
+osa 'quit app "Calculator"'; sleep 0.5
 N=$(lines)
 start open Calculator && ok "starts" || bad "starts"
 since "$N" | grep -o 't+[0-9]*ms first frame' | sed 's/^/        /'
@@ -110,7 +125,8 @@ check "click after zoom" "$(calc)" "7"
 rex zoom -b "$PANE" --off; sleep 2
 calibrate; "$KIT" click $(at 88 155); sleep 0.25; "$KIT" click $(at 88 320); sleep 0.3
 check "click after unzoom" "$(calc)" "2"
-osascript -e 'quit app "Calculator"' >/dev/null 2>&1
+answers Calculator && ok "Calculator still answers AppleScript" || bad "Calculator still answers AppleScript"
+osa 'quit app "Calculator"'
 
 echo "TextEdit: select, title bar, scroll"
 open -g -a TextEdit "$DOC"; sleep 1
@@ -123,7 +139,8 @@ read -r C0 _ <<< "$("$KIT" caret test-doc.txt)"
 [ "${C0:-0}" -gt 0 ] && ok "click places the cursor" || bad "click places the cursor (at ${C0:-?})"
 "$KIT" key 6 shift; sleep 0.4                          # ...and typing goes there (Z)
 "$KIT" selected test-doc.txt >/dev/null
-osascript -e 'tell application "TextEdit" to get paragraph 1 of (first document whose name is "test-doc.txt")' | grep -q Z && ok "typing goes to the cursor" || bad "typing goes to the cursor"
+"$KIT" text test-doc.txt | head -1 | grep -q Z && ok "typing goes to the cursor" || bad "typing goes to the cursor"
+answers TextEdit && ok "TextEdit still answers AppleScript" || bad "TextEdit still answers AppleScript"
 F0=$("$KIT" frame test-doc.txt)
 "$KIT" drag $(at 300 12) 120; sleep 0.8
 check "title bar doesn't move it" "$("$KIT" frame test-doc.txt)" "$F0"
