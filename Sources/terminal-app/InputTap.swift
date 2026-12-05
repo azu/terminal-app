@@ -100,6 +100,9 @@ final class InputTap: @unchecked Sendable {
     private var delivery: Delivery?
     private var lastKeyTarget: (pid: pid_t, wid: CGWindowID)?
     private var awakeWindows = Set<CGWindowID>()
+    /// Delivery queue only: menu shortcuts per app, and keys whose key up is dropped.
+    private var menuCache: [pid_t: (items: [Agent.MenuShortcut: AXUIElement], at: TimeInterval)] = [:]
+    private var pressedShortcutKeys = Set<Int>()
     private var remotePanelCache: RemotePanelCache?
     private var scrollTarget: (at: TimeInterval, pid: pid_t, wid: CGWindowID, origin: CGPoint)?
     private var keyTargetCheckedAt: TimeInterval = 0
@@ -513,6 +516,40 @@ final class InputTap: @unchecked Sendable {
     }
 
     /// A fresh key event like `e` (key, characters, modifiers, repeat), for the same reason.
+    /// The character of a cmd shortcut, as menus list it ("b" for cmd+b and cmd+shift+b).
+    private static func shortcutCharacter(_ e: CGEvent, flags: CGEventFlags) -> String? {
+        let code = e.getIntegerValueField(.keyboardEventKeycode)
+        if let name = keyNames[code] { return name.count == 1 ? name : nil }
+        // option changes the character (cmd+opt+b gives "∫"): the US letter for the key instead
+        if flags.contains(.maskAlternate) { return usLetters[code] }
+        var length = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        e.keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
+        let s = String(utf16CodeUnits: chars, count: length).lowercased()
+        return s.count == 1 ? s : usLetters[code]
+    }
+    private static let usLetters: [Int64: String] = [
+        0: "a", 1: "s", 2: "d", 3: "f", 4: "h", 5: "g", 6: "z", 7: "x", 8: "c", 9: "v", 11: "b", 12: "q",
+        13: "w", 14: "e", 15: "r", 16: "y", 17: "t", 18: "1", 19: "2", 20: "3", 21: "4", 22: "6", 23: "5",
+        24: "=", 25: "9", 26: "7", 27: "-", 28: "8", 29: "0", 31: "o", 32: "u", 34: "i", 35: "p", 37: "l",
+        38: "j", 40: "k", 43: ",", 44: "/", 45: "n", 46: "m", 47: ".",
+    ]
+
+    /// The app's menu item for a cmd shortcut, from a per-app cache (built once, rebuilt on a
+    /// miss at most every 5 s: menus can change).
+    private func menuItem(pid: pid_t, key: String, flags: CGEventFlags) -> AXUIElement? {
+        var want = 0
+        if flags.contains(.maskShift) { want |= 1 }
+        if flags.contains(.maskAlternate) { want |= 2 }
+        if flags.contains(.maskControl) { want |= 4 }
+        let k = Agent.MenuShortcut(key: key, modifiers: want)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let c = menuCache[pid], c.items[k] != nil || now - c.at < 5 { return c.items[k] }
+        let items = Agent.menuShortcuts(pid: pid)
+        menuCache[pid] = (items, now)
+        return items[k]
+    }
+
     private static func freshKey(like e: CGEvent) -> CGEvent? {
         let code = CGKeyCode(e.getIntegerValueField(.keyboardEventKeycode))
         guard let n = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: e.type == .keyDown) else { return nil }
@@ -809,6 +846,7 @@ final class InputTap: @unchecked Sendable {
 
         guard let ev = event.copy() else { return nil }
         let isDown = type == .keyDown
+        let shortcutKey = flags.contains(.maskCommand) ? Self.shortcutCharacter(event, flags: flags) : nil
         deliverQueue.async { [self] in
             let st = state.withLock { $0 }
             // A sheet or Open/Save panel over the middle of the pane gets the keys; once it's gone,
@@ -835,6 +873,19 @@ final class InputTap: @unchecked Sendable {
                 SkyLight.markActive(pid: keyDest.pid, windowID: keyDest.wid)
             }
             if isDown { lastKeyAt = now }
+            // A cmd shortcut: AppKit only looks in the menus of the active app, and the app is
+            // never activated, so its menu item is pressed through Accessibility (the key up too
+            // is dropped). Keys that aren't a menu shortcut (cmd+arrows in text) are posted.
+            if let shortcutKey {
+                if !isDown, pressedShortcutKeys.remove(Int(ev.getIntegerValueField(.keyboardEventKeycode))) != nil { return }
+                if isDown, let item = menuItem(pid: keyDest.pid, key: shortcutKey, flags: flags) {
+                    pressedShortcutKeys.insert(Int(ev.getIntegerValueField(.keyboardEventKeycode)))
+                    let r = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                    if debugInput { log("cmd shortcut \(shortcutKey) -> menu item (\(r.rawValue))") }
+                    if r == .success { return }
+                    menuCache[keyDest.pid] = nil
+                }
+            }
             SkyLight.postEvent(Self.freshKey(like: ev) ?? ev, toPid: keyDest.pid, windowID: keyDest.wid)
         }
         return nil

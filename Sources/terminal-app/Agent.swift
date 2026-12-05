@@ -292,19 +292,30 @@ enum Agent {
     }
 
     private static func menuItem(_ p: Pane, key: String, mods: Set<String>) -> AXUIElement? {
-        let app = AXUIElementCreateApplication(p.appPID)
-        guard let bar = attr(app, kAXMenuBarAttribute) else { return nil }
         var want = 0
         if mods.contains("shift") { want |= 1 }
         if mods.contains("alt") || mods.contains("opt") || mods.contains("option") { want |= 2 }
         if mods.contains("ctrl") || mods.contains("control") { want |= 4 }
-        var found: AXUIElement?
+        return menuShortcuts(pid: p.appPID)[MenuShortcut(key: key, modifiers: want)]
+    }
+
+    struct MenuShortcut: Hashable { let key: String; let modifiers: Int }
+
+    /// Every cmd shortcut in the app's menu bar (key: the lowercased character; modifiers as
+    /// Accessibility reports them: 1 shift, 2 option, 4 control).
+    static func menuShortcuts(pid: pid_t) -> [MenuShortcut: AXUIElement] {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let bar = attr(app, kAXMenuBarAttribute) else { return [:] }
+        var found: [MenuShortcut: AXUIElement] = [:]
         func search(_ e: AXUIElement, _ depth: Int) {
-            guard found == nil, depth < 6 else { return }
-            if let c = attr(e, kAXMenuItemCmdCharAttribute) as? String, c.lowercased() == key,
-               (attr(e, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0) == want {
-                found = e
-                return
+            guard depth < 6 else { return }
+            if let c = attr(e, kAXMenuItemCmdCharAttribute) as? String, !c.isEmpty {
+                let m = attr(e, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0
+                if m & 8 == 0 { // 8: no cmd
+                    let k = MenuShortcut(key: c.lowercased(), modifiers: m)
+                    if found[k] == nil { found[k] = e }
+                }
             }
             for k in children(e) { search(k, depth + 1) }
         }

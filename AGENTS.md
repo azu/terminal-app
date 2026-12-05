@@ -83,6 +83,10 @@ publishes it with its SHA-256, and updates frkcn/homebrew-tap once the repo is p
   filter (TCC error -3801): restart the stream.
 - **ScreenCaptureKit's window list can lag** for windows opened after the process asked once.
   Stage Manager lists strip windows at thumbnail size: use Accessibility's frame.
+- **cmd shortcuts:** AppKit matches key equivalents only against the active app's menus, and
+  the app is never active, so a cmd key from the keyboard presses the app's menu item through
+  Accessibility (`InputTap.menuItem`, cached per app). Keys that aren't a menu shortcut
+  (cmd+arrows in text) are posted as usual.
 - **Traffic lights** live in a separate small window; the close button ignores clicks without
   hover, so it's pressed through Accessibility.
 - **Main run loop:** `CFRunLoopRun()`, not `dispatchMain()` (display callbacks, AX observers).

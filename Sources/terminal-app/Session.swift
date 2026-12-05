@@ -45,6 +45,7 @@ final class Session: @unchecked Sendable {
     private var expectedFrame = CGRect.zero
     private var lastDisplayBounds = CGRect.zero
     private var hostWindowID: CGWindowID = 0
+    private var hostPID: pid_t = 0
 
     private var sources: [DispatchSourceProtocol] = []
     private var wakeObservers: [NSObjectProtocol] = []
@@ -93,6 +94,7 @@ final class Session: @unchecked Sendable {
         }
         let hostWin = HostTerminal.window()
         hostWindowID = hostWin?.id ?? 0
+        hostPID = hostWin?.pid ?? 0
         let hostName = HostTerminal.detectedKind.rawValue
 
         tty.enterRaw()
@@ -967,6 +969,18 @@ final class Session: @unchecked Sendable {
         }
     }
 
+    private func keepHostFront(after app: NSRunningApplication) {
+        let deadline = Date().addingTimeInterval(1.5)
+        while !app.isTerminated, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        for _ in 0..<10 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            guard SkyLight.frontmostPID() != hostPID else { continue }
+            NSRunningApplication(processIdentifier: hostPID)?.activate()
+            log("\(appName) quit and another app became active: made the terminal active again")
+            return
+        }
+    }
+
     func shutdown(message: String?) {
         guard !shuttingDown else { return }
         shuttingDown = true
@@ -977,7 +991,12 @@ final class Session: @unchecked Sendable {
         Agent.unregister()
 
         if launchedByUs && !opts.keepRunning {
-            NSRunningApplication(processIdentifier: target.pid)?.terminate()
+            let hostWasFront = hostPID > 0 && SkyLight.frontmostPID() == hostPID
+            let app = NSRunningApplication(processIdentifier: target.pid)
+            app?.terminate()
+            // When an app quits, macOS makes the next app in line active (often Finder), even if it
+            // never was: with Stage Manager that shelves the terminal. Give it back to the terminal.
+            if hostWasFront, let app { keepHostFront(after: app) }
         } else if target.openedForPane {
             target.close()
         } else {

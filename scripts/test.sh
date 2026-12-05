@@ -155,6 +155,9 @@ read -r C0 _ <<< "$("$KIT" caret test-doc.txt)"
 "$KIT" key 6 shift; sleep 0.4                          # ...and typing goes there (Z)
 "$KIT" selected test-doc.txt >/dev/null
 "$KIT" text test-doc.txt | head -1 | grep -q Z && ok "typing goes to the cursor" || bad "typing goes to the cursor"
+"$KIT" key 0 cmd; sleep 0.4                            # a cmd shortcut: its menu item (Edit > Select All)
+read -r S0 S1 <<< "$("$KIT" caret test-doc.txt)"
+[ "${S0:-1}" = 0 ] && [ "${S1:-0}" -gt 5000 ] && ok "cmd+a selects all (menu shortcut)" || bad "cmd+a selects all (selection ${S0:-?} ${S1:-?})"
 answers TextEdit && ok "TextEdit still answers AppleScript" || bad "TextEdit still answers AppleScript"
 F0=$("$KIT" frame test-doc.txt)
 "$KIT" drag $(at 300 12) 120; sleep 0.8
