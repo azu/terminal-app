@@ -18,7 +18,8 @@ tail -f ~/Library/Logs/terminal-app.log                  # all logging goes here
 `scripts/test.sh` splits two panes next to yours and drives them with the real mouse and
 keyboard (`scripts/testkit.swift`). Run it after any change to input, layout, capture or the
 display, and check `sysctl -n vm.loadavg` and `terminal-app doctor` first: on a loaded Mac
-(ColorSync busy) the WindowServer is slow and results mean nothing.
+(ColorSync busy) the WindowServer is slow and results mean nothing. The script measures
+WindowServer hit-test latency first (`testkit latency`) and refuses when it's slow.
 
 Releases: push a tag `vX.Y.Z` (.github/workflows/release.yml builds a universal binary,
 publishes it with its SHA-256, and updates frkcn/homebrew-tap once the repo is public).
@@ -49,6 +50,11 @@ publishes it with its SHA-256, and updates frkcn/homebrew-tap once the repo is p
   off for good (until it's restarted): six made while display setup kept failing did. Use the
   pool (`VirtualDisplay.Slot`); never take a new identity for a retry. `doctor` finds
   leftovers from older versions.
+- **Every private display created costs ColorSync a little, until reboot.** A macOS agent keeps
+  asking colorsync.displayservices for display info, about 25 more requests a minute for every
+  private display ever created since boot (measured: Rex splits add none; 3 panes added 74). A
+  day of heavy testing gets ColorSync to 40% CPU and more. Don't create displays you don't need
+  (a zoom that outgrows the display swaps it for a new one); a reboot resets it.
 - **Display modes:** once a process has read display modes, it never sees later displays'
   modes; the mode is set by a fresh process (`--configure-display`). `CGDisplayPixelsWide`
   reports points for HiDPI modes.

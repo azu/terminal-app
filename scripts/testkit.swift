@@ -144,6 +144,21 @@ case "rex":    // Rex's main window: X Y W H
         .compactMap { CGRect(dictionaryRepresentation: $0[kCGWindowBounds as String] as! CFDictionary) }
         .max { $0.width * $0.height < $1.width * $1.height }
     if let r { print(Int(r.minX), Int(r.minY), Int(r.width), Int(r.height)) }
+case "latency": // WindowServer hit-test latency, p50 and p90 in ms (slow = results mean nothing)
+    let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    typealias Main = @convention(c) () -> Int32
+    typealias Find = @convention(c) (Int32, CGWindowID, Int32, CGWindowID, UnsafePointer<CGPoint>, UnsafeMutablePointer<CGPoint>, UnsafeMutablePointer<CGWindowID>, UnsafeMutablePointer<Int32>) -> CGError
+    let cid = unsafeBitCast(dlsym(h, "SLSMainConnectionID")!, to: Main.self)()
+    let find = unsafeBitCast(dlsym(h, "SLSFindWindowAndOwner")!, to: Find.self)
+    var p = CGPoint(x: 400, y: 400), times: [Double] = []
+    for _ in 0..<100 {
+        var wp = CGPoint.zero, wid: CGWindowID = 0, owner: Int32 = 0
+        let t = DispatchTime.now().uptimeNanoseconds
+        _ = find(cid, 0, 1, 0, &p, &wp, &wid, &owner)
+        times.append(Double(DispatchTime.now().uptimeNanoseconds - t) / 1e6); usleep(5_000)
+    }
+    times.sort()
+    print(String(format: "%.2f %.2f", times[50], times[90]))
 case "noop": break
 default:
     print("usage: testkit move|click|drag|scroll|calc|selected|visible|rex ...")

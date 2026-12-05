@@ -54,7 +54,7 @@ enum Doctor {
         }
         if let cpu = colorSyncCPU(), cpu > 25 {
             warn(String(format: "ColorSync is using %.0f%% CPU: the WindowServer is slow and clicks can be late or lost", cpu),
-                 "usually leftover display profiles (above), or ColorSync still busy with ones removed; restart it:\n\(restartColorSync)")
+                 "leftover display profiles (above), or many private displays created since startup (each adds\nload until a restart: a reboot clears it); restarting ColorSync may help:\n\(restartColorSync)")
         }
 
         // Private displays with no terminal-app running (they go with their process, so this means one hung).
@@ -93,18 +93,29 @@ enum Doctor {
         return ids.prefix(Int(n)).filter { CGDisplayVendorNumber($0) == 0x3758 }
     }
 
+    /// ColorSync's CPU use now: CPU time used over 1.5 s (ps's %cpu is a decaying average, which
+    /// stays high for a while after a display came or went).
     private static func colorSyncCPU() -> Double? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/ps")
-        p.arguments = ["-axo", "%cpu=,comm="]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        guard (try? p.run()) != nil else { return nil }
-        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        p.waitUntilExit()
-        return out.split(separator: "\n").filter { $0.contains("colorsync") }
-            .compactMap { Double($0.trimmingCharacters(in: .whitespaces).split(separator: " ").first ?? "") }
-            .reduce(0, +)
+        func cpuSeconds() -> Double? {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/ps")
+            p.arguments = ["-axo", "time=,comm="]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            guard (try? p.run()) != nil else { return nil }
+            let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            // time is [[dd-]hh:]mm:ss.ss
+            return out.split(separator: "\n").filter { $0.contains("colorsync") }.compactMap { line -> Double? in
+                guard let t = line.trimmingCharacters(in: .whitespaces).split(separator: " ").first else { return nil }
+                let parts = t.replacingOccurrences(of: "-", with: ":").split(separator: ":").compactMap { Double($0) }
+                return parts.reduce(0) { $0 * 60 + $1 }
+            }.reduce(0, +)
+        }
+        guard let a = cpuSeconds() else { return nil }
+        usleep(1_500_000)
+        guard let b = cpuSeconds() else { return nil }
+        return max(0, b - a) / 1.5 * 100
     }
 
     private static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
