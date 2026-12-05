@@ -125,6 +125,10 @@ final class VirtualDisplay {
             }
             usleep(25_000)
         } while Date() < deadline
+        let cur = CGDisplayCopyDisplayMode(id)
+        let modes = (CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode]) ?? []
+        log("display \(id): wanted \(w)x\(h)@\(scale)x \(hz)Hz; current \(cur.map { "\($0.width)x\($0.height) px \($0.pixelWidth)x\($0.pixelHeight) \($0.refreshRate)Hz" } ?? "none"); " +
+            "modes: " + modes.prefix(8).map { "\($0.width)x\($0.height)/\($0.pixelWidth)x\($0.pixelHeight)@\(Int($0.refreshRate))\($0.isUsableForDesktopGUI() ? "" : " (not usable)")" }.joined(separator: ", "))
         return false
     }
 
