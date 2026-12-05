@@ -71,13 +71,16 @@ calibrate() {
     since "$n" | grep -q calibrated && break; done
   local off geo
   off=$(grep calibrated "$LOG" | tail -1 | sed -E 's/.*offset \(([-0-9.]+), ([-0-9.]+)\).*/\1 \2/')
-  geo=$(grep geometry "$LOG" | tail -1 | sed -E 's/.*window=([-0-9]+),([-0-9]+) content=([-0-9]+),([-0-9]+).*/\1 \2 \3 \4/')
-  read -r OX OY <<< "$off"; read -r GX GY CX CY <<< "$geo"
+  # the window's place, and what's captured (viewport x,y,width) and drawn (width): a window
+  # larger than the pane is shown whole, scaled down
+  geo=$(grep geometry "$LOG" | tail -1 | sed -E 's/.*window=([-0-9]+),([-0-9]+) .* viewport=([-0-9]+),([-0-9]+),([0-9]+) draw=([0-9]+)x.*/\1 \2 \3 \4 \5 \6/')
+  read -r OX OY <<< "$off"; read -r GX GY CX CY VW DW <<< "$geo"
   PX=$((RX + ${OX%.*})); PY=$((RY + ${OY%.*})); WX=$((GX - CX)); WY=$((GY - CY))
-  [ -n "${VERBOSE:-}" ] && echo "        pane at $PX,$PY, window at +$WX,+$WY in it"
+  K=$(echo "scale=4; $DW / $VW" | bc)
+  [ -n "${VERBOSE:-}" ] && echo "        pane at $PX,$PY, window at +$WX,+$WY in it, drawn at x$K"
 }
 # at X Y: screen point of window point X Y
-at() { echo $((PX + WX + $1)) $((PY + WY + $2)); }
+at() { echo "$PX $PY $WX $WY $1 $2 $K" | awk '{ printf "%d %d\n", $1 + ($3 + $5) * $7, $2 + ($4 + $6) * $7 }'; }
 calc() { "$KIT" calc | sed -E 's/.*\| //'; }
 
 echo "Calculator: mouse"

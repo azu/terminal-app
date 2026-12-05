@@ -385,16 +385,27 @@ final class Session: @unchecked Sendable {
         }
         expectedFrame = CGRect(origin: origin(for: f.size), size: f.size)
         if vd == nil { contentRect = expectedFrame }
-        activeCaptureRect = contentRect
-        activeDrawSize = contentRect.size
+        (activeCaptureRect, activeDrawSize) = baseViewport()
 
         if debugInput {
-            log("geometry window=\(Int(expectedFrame.minX)),\(Int(expectedFrame.minY)) content=\(Int(contentRect.minX)),\(Int(contentRect.minY)) size=\(Int(expectedFrame.width))x\(Int(expectedFrame.height)) pane=\(Int(contentRect.width))x\(Int(contentRect.height))")
+            log("geometry window=\(Int(expectedFrame.minX)),\(Int(expectedFrame.minY)) content=\(Int(contentRect.minX)),\(Int(contentRect.minY)) size=\(Int(expectedFrame.width))x\(Int(expectedFrame.height)) pane=\(Int(contentRect.width))x\(Int(contentRect.height)) viewport=\(Int(activeCaptureRect.minX)),\(Int(activeCaptureRect.minY)),\(Int(activeCaptureRect.width)) draw=\(Int(activeDrawSize.width))x\(Int(activeDrawSize.height))")
         }
         let fillsPane = abs(expectedFrame.width - contentRect.width) <= 8 && abs(expectedFrame.height - contentRect.height) <= 8
         pump?.queue.async { [weak self] in
             self?.renderer?.fillRoundedCorners = fillsPane
         }
+    }
+
+    /// What's captured and how large it's drawn: the pane's area, 1:1; or, when the window is
+    /// larger than the pane and can't shrink (Calculator in a small pane), the pane's area grown
+    /// to hold the whole window, scaled down to fit (the window shown whole, like a sheet).
+    private func baseViewport() -> (CGRect, CGSize) {
+        guard vd != nil, expectedFrame.width > contentRect.width + 2 || expectedFrame.height > contentRect.height + 2 else {
+            return (contentRect, contentRect.size)
+        }
+        let r = contentRect.union(expectedFrame)
+        let k = min(contentRect.width / max(r.width, 1), contentRect.height / max(r.height, 1), 1)
+        return (r, CGSize(width: max(2, (r.width * k).rounded(.down)), height: max(2, (r.height * k).rounded(.down))))
     }
 
     private func origin(for size: CGSize) -> CGPoint {
@@ -921,8 +932,7 @@ final class Session: @unchecked Sendable {
 
         clampedChildWindows.formIntersection(seen)
 
-        var desired = contentRect
-        var desiredDraw = contentRect.size
+        var (desired, desiredDraw) = baseViewport()
         if !sheetUnion.isNull, let vd {
             let clamped = sheetUnion.insetBy(dx: -4, dy: -4).intersection(vd.bounds)
             if clamped.width > contentRect.width + 2 {
