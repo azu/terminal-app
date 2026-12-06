@@ -21,10 +21,17 @@ final class InputTap: @unchecked Sendable {
         var content = CGRect.zero
         /// Visible pane size in points (hit-testing and coordinate mapping).
         var paneSize = CGSize.zero
+        var scale: CGFloat = 1
         var window = CGRect.zero
         var closeButton = CGRect.null
         /// Height of the window's title bar and toolbar (from its close button and toolbar).
         var titleBand: CGFloat = 28
+
+        func panePixel(at point: CGPoint) -> CGPoint? {
+            guard content.contains(point) else { return nil }
+            return CGPoint(x: (point.x - content.minX) * paneSize.width * scale / content.width,
+                           y: (point.y - content.minY) * paneSize.height * scale / content.height)
+        }
     }
 
     struct Chord: Hashable { let flags: UInt64; let key: String }
@@ -39,9 +46,11 @@ final class InputTap: @unchecked Sendable {
         var targetWindow: CGWindowID = 0
         var offset: CGPoint?
         var layout = Layout()
-        var usesInputMethod = false
         var paneFocused = true
         var released = false
+        var usesInputMethod = false
+        /// Caret position in pane pixels, the same units as rendered frames and the PTY.
+        var fallbackCaret: CGPoint?
         var hostChords: Set<Chord> = []
     }
 
@@ -85,6 +94,7 @@ final class InputTap: @unchecked Sendable {
     private let onRelease: () -> Void
     private let onPress: () -> Void
     var onCloseButton: () -> Void = {}
+    var onCaretPosition: ((CGPoint) -> Void)?
     var onCalibrated: (() -> Void)?
 
     private let state: OSAllocatedUnfairLock<State>
@@ -124,6 +134,7 @@ final class InputTap: @unchecked Sendable {
 
     private let refresher = DispatchQueue(label: "terminal-app.geometry", qos: .userInitiated)
     private var refreshTimer: DispatchSourceTimer?
+    private var lastCaretCheck: TimeInterval = 0
 
     private static let focusNotification = "com.github.frkcn.terminal-app.pane-focused" as CFString
     private static let activePaneFile = FileManager.default.homeDirectoryForCurrentUser
@@ -157,9 +168,28 @@ final class InputTap: @unchecked Sendable {
     var isCalibrated: Bool { state.withLock { $0.offset != nil } }
     var currentHostWindow: CGWindowID { state.withLock { $0.hostWindow } }
 
-    func setLayout(_ l: Layout) { state.withLock { $0.layout = l } }
+    func setLayout(_ layout: Layout) {
+        state.withLock {
+            if $0.layout.content != layout.content || $0.layout.paneSize != layout.paneSize || $0.layout.scale != layout.scale {
+                $0.fallbackCaret = nil
+            }
+            $0.layout = layout
+        }
+    }
+
+    func setRenderedCaret(_ point: CGPoint) {
+        state.withLock { s in
+            let pixels = CGSize(width: s.layout.paneSize.width * s.layout.scale, height: s.layout.paneSize.height * s.layout.scale)
+            guard CGRect(origin: .zero, size: pixels).contains(point) else { return }
+            s.fallbackCaret = point
+        }
+    }
+
+    private func rememberCaretClick(_ point: CGPoint, layout: Layout) {
+        if let pixel = layout.panePixel(at: point) { setRenderedCaret(pixel) }
+    }
     func setTargetWindow(_ id: CGWindowID) {
-        state.withLock { $0.targetWindow = id }
+        state.withLock { $0.targetWindow = id; $0.fallbackCaret = nil }
         deliverQueue.async { [self] in
             hoverUI.leave()
             lastKeyTarget = (targetPID, id)
@@ -334,7 +364,7 @@ final class InputTap: @unchecked Sendable {
         registerFocusCoordination()
         let timer = DispatchSource.makeTimerSource(queue: refresher)
         timer.schedule(deadline: .now(), repeating: 0.1)
-        timer.setEventHandler { [weak self] in self?.refreshGeometry(); self?.watchForLostRelease() }
+        timer.setEventHandler { [weak self] in self?.refreshGeometry(); self?.watchForLostRelease(); self?.refreshCaretPosition() }
         timer.resume()
         refreshTimer = timer
 
@@ -481,6 +511,7 @@ final class InputTap: @unchecked Sendable {
             if let fresh = Self.freshMouse(like: ev, at: mapped, number: number) {
                 SkyLight.postEvent(fresh, toPid: dest.pid, windowID: dest.wid, windowLocation: dest.winLoc)
             }
+            if isLeftDown { rememberCaretClick(mapped, layout: st.layout) }
             // Nothing slow here: the release is queued behind this.
             delivery = Delivery(dest: dest.pid, window: dest.wid, windowOrigin: CGPoint(x: mapped.x - dest.winLoc.x, y: mapped.y - dest.winLoc.y), dropped: false,
                                 wantsText: isLeftDown, point: mapped)
@@ -516,6 +547,7 @@ final class InputTap: @unchecked Sendable {
                 SkyLight.postEvent(ev, toPid: dest.pid, windowID: dest.wid, windowLocation: dest.winLoc)
             }
             lastKeyTarget = (dest.pid, dest.wid)
+            rememberCaretClick(mapped, layout: st.layout)
             if debugInput { log("replayed first click -> pid=\(dest.pid) wid=\(dest.wid) local=\(dest.winLoc)") }
         }
         DispatchQueue.main.async(execute: onPress)
@@ -701,6 +733,7 @@ final class InputTap: @unchecked Sendable {
                 SkyLight.postEvent(fresh, toPid: d.dest, windowID: d.window, windowLocation: CGPoint(x: mapped.x - d.windowOrigin.x, y: mapped.y - d.windowOrigin.y))
             }
             if debugInput, ending { log("release -> pid=\(d.dest) wid=\(d.window) at \(mapped) dragged=\(d.dragged) from host \(ev.location)") }
+            if ending, d.dragged, d.wantsText { rememberCaretClick(mapped, layout: g.layout) }
             if ending, !d.dragged, d.wantsText {
                 // After AppKit has handled the click itself (it puts the old selection back).
                 let clicks = Int(ev.getIntegerValueField(.mouseEventClickState)), extend = ev.flags.contains(.maskShift), point = d.point
@@ -950,6 +983,52 @@ final class InputTap: @unchecked Sendable {
         }
         if isDown { lastKeyAt = now }
         return keyDest
+    }
+
+    // The terminal positions its IME at its own text cursor. Map the app's caret
+    // through the same crop and scale as the picture, off the event tap thread.
+    private func refreshCaretPosition() {
+        let s = state.withLock { $0 }
+        // The IME may ask the terminal for its position as soon as the input source
+        // switches. Keep the anchor warm in a focused pane before composition starts.
+        let now = ProcessInfo.processInfo.systemUptime
+        let interval = s.usesInputMethod && s.paneFocused ? 0.1 : 0.4
+        guard !s.released, now - lastCaretCheck >= interval,
+              s.layout.content.width > 0, s.layout.content.height > 0 else { return }
+        lastCaretCheck = now
+        if let point = accessibleCaret(in: s.targetWindow), let pixel = s.layout.panePixel(at: point) {
+            onCaretPosition?(pixel)
+        } else if let point = s.fallbackCaret {
+            onCaretPosition?(point)
+        }
+    }
+
+    private func accessibleCaret(in windowID: CGWindowID) -> CGPoint? {
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appAX, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        let element = focused as! AXUIElement
+        var wid: CGWindowID = 0
+        if _AXUIElementGetWindow(element, &wid) != .success || wid == 0 {
+            var window: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &window) == .success,
+                  let window, CFGetTypeID(window) == AXUIElementGetTypeID(),
+                  _AXUIElementGetWindow(window as! AXUIElement, &wid) == .success else { return nil }
+        }
+        guard wid == windowID else { return nil }
+        var selection: CFTypeRef?
+        var range = CFRange()
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &selection) == .success,
+              let selection, CFGetTypeID(selection) == AXValueGetTypeID(),
+              AXValueGetValue(selection as! AXValue, .cfRange, &range) else { return nil }
+        range.length = 0
+        var bounds: CFTypeRef?
+        var rect = CGRect.zero
+        guard let caret = AXValueCreate(.cfRange, &range),
+              AXUIElementCopyParameterizedAttributeValue(element, kAXBoundsForRangeParameterizedAttribute as CFString, caret, &bounds) == .success,
+              let bounds, CFGetTypeID(bounds) == AXValueGetTypeID(),
+              AXValueGetValue(bounds as! AXValue, .cgRect, &rect), rect.height > 0 else { return nil }
+        return CGPoint(x: rect.minX, y: rect.midY)
     }
 
     func receiveTerminalInput(text: String? = nil, key: CGKeyCode? = nil, shift: Bool = false) {

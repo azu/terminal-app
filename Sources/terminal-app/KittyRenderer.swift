@@ -13,6 +13,8 @@ final class KittyRenderer {
     private var frameW = 0, frameH = 0
     private var prevBuffer: CVPixelBuffer?
     private var needsFull = true
+    var onBlinkingCaret: ((CGPoint) -> Void)?
+    private var lastCaretChange: (rect: CGRect, at: TimeInterval, from: UInt32, to: UInt32)?
     private var activeOverlayIDs = Set<UInt32>()
 
     private var shmCounter: UInt64 = 0
@@ -40,6 +42,7 @@ final class KittyRenderer {
         limitW = max(paneWidth, 1)
         limitH = max(paneHeight, 1)
         needsFull = true
+        lastCaretChange = nil
         prevBuffer = nil
         guard cellWidth != cellW || cellHeight != cellH else { return }
         cellW = max(cellWidth, 1)
@@ -100,6 +103,23 @@ final class KittyRenderer {
         let box = tapp_find_dirty_box(src, bpr, prevSrc, prevBpr, 0, 0, Int32(w), Int32(h))
         guard box.dirty != 0 else { return }
 
+        // A stationary insertion bar repeatedly changes the same narrow rectangle.
+        // Reuse the image diff so GPU editors need no additional capture or pixel scan.
+        let width = Int(box.x1 - box.x0), height = Int(box.y1 - box.y0)
+        if width > 0, width <= max(2, cellW / 3), height >= max(6, cellH / 3), height <= cellH * 3, height >= width * 3 {
+            let rect = CGRect(x: Int(box.x0), y: Int(box.y0), width: width, height: height)
+            let x = Int(rect.midX), y = Int(rect.midY)
+            let from = UnsafeRawPointer(prevSrc + y * prevBpr + x * 4).load(as: UInt32.self)
+            let to = UnsafeRawPointer(src + y * bpr + x * 4).load(as: UInt32.self)
+            if let last = lastCaretChange, last.rect == rect, from != to,
+               last.from == to, last.to == from, (0.15...1.5).contains(started - last.at) {
+                onBlinkingCaret?(CGPoint(x: rect.minX, y: rect.midY))
+            }
+            lastCaretChange = (rect, started, from, to)
+        } else {
+            lastCaretChange = nil
+        }
+
         let cols = (w + tileW - 1) / tileW
         let tx0 = Int(box.x0) / tileW
         let tx1 = min(cols - 1, (Int(box.x1) - 1) / tileW)
@@ -151,7 +171,7 @@ final class KittyRenderer {
             let col = t.x0 / cellW + 1
             let tilePtr = src + t.y0 * bpr + t.x0 * 4
             let touchesEdge = fillRoundedCorners && (t.y0 < 28 || t.y0 + t.th > h - 28)
-            if appendSHM(&out, id: id, zIndex: 1, src: tilePtr, bpr: bpr, w: t.tw, h: t.th, row: row, col: col, fillCorners: touchesEdge) {
+            if appendSHM(&out, id: id, zIndex: -1, src: tilePtr, bpr: bpr, w: t.tw, h: t.th, row: row, col: col, fillCorners: touchesEdge) {
                 activeOverlayIDs.insert(id)
             }
         }
@@ -180,7 +200,8 @@ final class KittyRenderer {
             activeOverlayIDs.removeAll(keepingCapacity: true)
         }
 
-        _ = appendSHM(&out, id: 1, zIndex: 0, src: src, bpr: bpr, w: w, h: h, row: 1, col: 1, fillCorners: fillRoundedCorners)
+        // Keep both the base and its patches behind terminal-drawn IME preedit text.
+        _ = appendSHM(&out, id: 1, zIndex: -2, src: src, bpr: bpr, w: w, h: h, row: 1, col: 1, fillCorners: fillRoundedCorners)
 
         out.append(contentsOf: Self.syncEnd)
         bytesSent += out.count
@@ -239,6 +260,7 @@ final class KittyRenderer {
         return true
     }
 
-    private static let syncBegin = Array("\u{1b}[?2026h".utf8)
-    private static let syncEnd = Array("\u{1b}[?2026l".utf8)
+    // Image placements move the terminal cursor. Keep the IME anchor across every frame.
+    private static let syncBegin = Array("\u{1b}[?2026h\u{1b}7".utf8)
+    private static let syncEnd = Array("\u{1b}8\u{1b}[?2026l".utf8)
 }

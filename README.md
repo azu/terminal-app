@@ -37,7 +37,10 @@ the keyboard, cmd-shortcuts. Pointer movement is forwarded to the target window.
 that expose macOS accessibility actions for hover can also show and dismiss their alternate UI.
 Controls that depend on native tracking-area entry and exit can behave differently in a pane. With a macOS input method selected, compose and choose candidates
 in the host terminal. Confirming the conversion sends the text to the app in the pane.
-`terminal-app doctor` checks permissions and leftovers.
+The terminal shows uncommitted text one row below the insertion point, or one row above it
+in the bottom quarter of the pane. macOS positions its candidate list around that text.
+The pane gets the insertion point through Accessibility or, when the app omits it, from
+the last editor click or a detected blinking insertion bar. `terminal-app doctor` checks permissions and leftovers.
 
 ## How it works
 

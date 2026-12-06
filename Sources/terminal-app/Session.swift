@@ -109,7 +109,7 @@ final class Session: @unchecked Sendable {
         pump = FramePump { [unowned self] pb in self.renderer.render(pb) }
         log("start app=\(appName) pid=\(target.pid) win=\(target.windowID) host=\(hostName) mode=\(vd != nil ? "display" : "window") fps=\(effectiveFPS) scale=\(scale)")
 
-        tty.write("\u{1b}[H \(appName)  ·  ctrl+esc: keyboard back to \(hostName)  ·  ctrl+q: close")
+        tty.write("\u{1b}[H \(appName)  ·  ctrl+esc: keyboard back to \(hostName)  ·  ctrl+q: close\u{1b}[H")
 
         if let vd {
             let offDesktop = CGPoint(x: vd.bounds.minX, y: vd.bounds.minY + 40)
@@ -187,6 +187,26 @@ final class Session: @unchecked Sendable {
                 self?.pressAt = Date()
             }
         )
+        var lastCaretCell: (Int, Int)?
+        tap.onCaretPosition = { [weak self] point in
+            guard let self else { return }
+            let size = tty.size()
+            guard size.cellWidth > 0, size.cellHeight > 0 else { return }
+            let col = min(size.cols, 1 + Int(point.x * CGFloat(size.cols) / CGFloat(size.width)))
+            let caretRow = 1 + Int(point.y * CGFloat(size.rows) / CGFloat(size.height))
+            let nearBottom = caretRow > size.rows * 3 / 4
+            let row = min(size.rows, max(1, caretRow + (nearBottom ? -1 : 1)))
+            if let lastCaretCell, lastCaretCell == (row, col) { return }
+            lastCaretCell = (row, col)
+            tty.write("\u{1b}[\(row);\(col)H")
+            if debugInput { log("IME caret row=\(row) column=\(col)") }
+        }
+        pump.queue.async { [weak self, weak tap] in
+            guard let self else { return }
+            renderer.onBlinkingCaret = { [weak tap] point in
+                tap?.setRenderedCaret(point)
+            }
+        }
         tap.setLayout(layoutForTap())
         if let focused = HostTerminal.rexPaneFocused() { tap.setPaneFocused(focused) }
         DispatchQueue.global().async { [weak tap] in
@@ -424,6 +444,7 @@ final class Session: @unchecked Sendable {
         return InputTap.Layout(
             content: cap,
             paneSize: drawSz,
+            scale: scale,
             window: expectedFrame,
             closeButton: close.isNull ? close : close.offsetBy(dx: expectedFrame.minX, dy: expectedFrame.minY),
             titleBand: target.titleBandHeight()
