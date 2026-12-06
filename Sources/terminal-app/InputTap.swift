@@ -93,7 +93,7 @@ final class InputTap: @unchecked Sendable {
     // Tap thread only.
     private var gesture: Gesture?
     private var gestureNumber: Int64 = 0
-    private var lastHoverAt: TimeInterval = 0
+    private var hoveringPane = false
 
     // Delivery queue only.
     private let deliverQueue = DispatchQueue(label: "terminal-app.deliver", qos: .userInteractive)
@@ -107,7 +107,10 @@ final class InputTap: @unchecked Sendable {
     private var scrollTarget: (at: TimeInterval, pid: pid_t, wid: CGWindowID, origin: CGPoint)?
     private var keyTargetCheckedAt: TimeInterval = 0
     private var lastKeyAt: TimeInterval = 0
-    private let pendingHover = OSAllocatedUnfairLock<CGPoint?>(initialState: nil)
+    private let pendingHover = OSAllocatedUnfairLock(initialState: (point: Optional<CGPoint>.none, scheduled: false))
+    // Delivery queue only.
+    private var hoverWindow: (pid: pid_t, wid: CGWindowID, origin: CGPoint)?
+    private let hoverUI = HoverUI()
     /// When a left press was let through because the pane's place wasn't known.
     private let missedPress = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
     /// An open gesture (button, since when), for the watch on lost releases; the tap's run loop.
@@ -155,7 +158,10 @@ final class InputTap: @unchecked Sendable {
     func setLayout(_ l: Layout) { state.withLock { $0.layout = l } }
     func setTargetWindow(_ id: CGWindowID) {
         state.withLock { $0.targetWindow = id }
-        deliverQueue.async { [self] in lastKeyTarget = (targetPID, id) }
+        deliverQueue.async { [self] in
+            hoverUI.leave()
+            lastKeyTarget = (targetPID, id)
+        }
     }
     func setHostChords(_ chords: Set<Chord>) { state.withLock { $0.hostChords = chords } }
     func setPaneFocused(_ focused: Bool) {
@@ -713,26 +719,47 @@ final class InputTap: @unchecked Sendable {
     private func handleHover(_ e: CGEvent) -> Unmanaged<CGEvent>? {
         // A plain move means no button is down: a gesture still open lost its release.
         endLostGesture(at: e.location)
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastHoverAt >= 0.016 else { return pass(e) }
         let s = state.withLock { $0 }
-        guard let hit = paneHit(e.location, s) else { return pass(e) }
-        lastHoverAt = now
-        let mapped = mapPanePoint(paneX: hit.pane.x, paneY: hit.pane.y, paneSize: hit.size, content: s.layout.content)
-        let first = pendingHover.withLock { p -> Bool in
-            defer { p = mapped }
-            return p == nil
+        let hit = paneHit(e.location, s)
+        guard hit != nil || hoveringPane else { return pass(e) }
+        hoveringPane = hit != nil
+        let point = hit.map { mapPanePoint(paneX: $0.pane.x, paneY: $0.pane.y, paneSize: $0.size, content: s.layout.content) }
+        let schedule = pendingHover.withLock { pending in
+            pending.point = point
+            guard !pending.scheduled else { return false }
+            pending.scheduled = true
+            return true
         }
-        if first {
-            deliverQueue.async { [self] in
-                guard let m = pendingHover.withLock({ p -> CGPoint? in defer { p = nil }; return p }) else { return }
-                let st = state.withLock { $0 }
-                let dest = resolveDestination(hit: SkyLight.findWindow(at: m), mapped: m, s: st)
-                guard let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: m, mouseButton: .left) else { return }
-                SkyLight.postEvent(ev, toPid: dest.pid, windowID: dest.wid, windowLocation: dest.winLoc)
+        if schedule {
+            deliverQueue.asyncAfter(deadline: .now() + .milliseconds(16)) { [self] in
+                let point = pendingHover.withLock { pending in
+                    pending.scheduled = false
+                    return pending.point
+                }
+                deliverHover(point)
             }
         }
         return pass(e)
+    }
+
+    private func deliverHover(_ point: CGPoint?) {
+        let s = state.withLock { $0 }
+        let dest = point.map { resolveDestination(hit: SkyLight.findWindow(at: $0), mapped: $0, s: s) }
+        if let old = hoverWindow, old.wid != dest?.wid || old.pid != dest?.pid {
+            let outside = CGPoint(x: -1, y: -1)
+            postHover(at: CGPoint(x: old.origin.x - 1, y: old.origin.y - 1), in: outside, pid: old.pid, wid: old.wid)
+            hoverWindow = nil
+        }
+        guard let point, let dest else { hoverUI.leave(); return }
+        postHover(at: point, in: dest.winLoc, pid: dest.pid, wid: dest.wid)
+        hoverWindow = (dest.pid, dest.wid, CGPoint(x: point.x - dest.winLoc.x, y: point.y - dest.winLoc.y))
+        let app = dest.pid == targetPID ? appAX : AXUIElementCreateApplication(dest.pid)
+        hoverUI.move(to: point, in: app, window: dest.wid)
+    }
+
+    private func postHover(at point: CGPoint, in local: CGPoint, pid: pid_t, wid: CGWindowID) {
+        guard let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else { return }
+        SkyLight.postEvent(ev, toPid: pid, windowID: wid, windowLocation: local)
     }
 
     /// Resolves the exact `(pid, wid, windowPoint)` for a hit on the virtual display.

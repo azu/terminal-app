@@ -33,7 +33,9 @@ terminal-app open --window notes TextEdit            # one window of a running a
 
 In the pane: the window's **red button** or **ctrl+q** closes it, **ctrl+esc** gives the
 keyboard back to the terminal. Everything else is the app's: clicks, drags, scroll, hover,
-the keyboard, cmd-shortcuts. `terminal-app doctor` checks permissions and leftovers.
+the keyboard, cmd-shortcuts. Pointer movement is forwarded to the target window. Controls
+that expose macOS accessibility actions for hover can also show and dismiss their alternate UI.
+Controls that depend on native tracking-area entry and exit can behave differently in a pane. `terminal-app doctor` checks permissions and leftovers.
 
 ## How it works
 
