@@ -31,8 +31,8 @@ if awk -v a="$ws50" -v b="$ws90" 'BEGIN { exit !(a > 2 || b > 10) }'; then
   echo "fix that first (FORCE=1 runs anyway)"; [ -n "${FORCE:-}" ] || exit 2
 fi
 
-PANE=$(rex split -b "$REX_BLOCK" --focus=false)              # the app's pane
-OTHER=$(rex split -b "$PANE" --split=below --focus=false)    # a plain shell next to it
+PANE=$(rex split -b "$REX_BLOCK" --focus=false) || exit 2              # the app's pane
+OTHER=$(rex split -b "$PANE" --split=below --focus=false) || { rex block close "$PANE"; exit 2; }
 sleep 2   # let their shells start
 # answers APP: the app still answers AppleScript (within 10 s; an app that stops handling
 # Apple events hangs every script that talks to it)
