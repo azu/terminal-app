@@ -66,7 +66,7 @@ func parseOptions() -> Options {
 
 func usage(_ code: Int32) -> Never {
     let text = """
-    usage: terminal-app [open] [options] <app name | bundle id | path.app> [-- <args for the app>]
+    usage: terminal-app [open] [options] <app name | bundle id | path.app | file> [-- <args for the app>]
 
     Runs a macOS app inside this terminal pane (Rex, Ghostty, kitty). The app gets a private
     display, its window fills the pane, and it gets the pane's mouse and keyboard.
@@ -179,6 +179,7 @@ Task {
             throw AppError("allow \(HostTerminal.detectedKind.rawValue) in System Settings > Privacy & Security > Accessibility, then run this again")
         }
 
+        let document = try documentToOpen(name)
         let scale = HostTerminal.scale() ?? 2
         let hz = options.fps ?? HostTerminal.refreshRate()
         let tsize = TTY().size()
@@ -186,8 +187,8 @@ Task {
 
         if options.noVirtualDisplay {
             // Window-only mode: zero CGVirtualDisplay created
-            let resolved = try await resolveApp(name, launchHidden: false, appArgs: options.appArgs)
-            let target = try await WindowTarget.find(pid: resolved.app.processIdentifier, title: options.window, preferNewSince: resolved.existingWindows)
+            let resolved = try await resolveApp(name, launchHidden: false, appArgs: options.appArgs, document: document)
+            let target = try await WindowTarget.find(pid: resolved.app.processIdentifier, title: options.window, preferNewSince: resolved.existingWindows, document: document)
             let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             let s = Session(
                 target: target,
@@ -216,11 +217,11 @@ Task {
             let displayTask = Task.detached {
                 await VirtualDisplay.make(name: "Pane · \(name)", size: paneSize, scale: scale, refreshRate: hz)
             }
-            let resolved = try await resolveApp(name, launchHidden: true, appArgs: options.appArgs)
+            let resolved = try await resolveApp(name, launchHidden: true, appArgs: options.appArgs, document: document)
             let target: WindowTarget
             let display: (VirtualDisplay, SCDisplay, SCShareableContent)
             do {
-                target = try await WindowTarget.find(pid: resolved.app.processIdentifier, title: options.window, preferNewSince: resolved.existingWindows)
+                target = try await WindowTarget.find(pid: resolved.app.processIdentifier, title: options.window, preferNewSince: resolved.existingWindows, document: document)
                 guard let d = await displayTask.value else { throw AppError("couldn't create the pane's display") }
                 display = d
             } catch {

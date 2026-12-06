@@ -293,7 +293,7 @@ final class WindowTarget {
         return Self.isOpenSavePanelFrame(f, title: title)
     }
 
-    static func find(pid: pid_t, title: String? = nil, preferNewSince existing: Set<CGWindowID>? = nil) async throws -> WindowTarget {
+    static func find(pid: pid_t, title: String? = nil, preferNewSince existing: Set<CGWindowID>? = nil, document: URL? = nil) async throws -> WindowTarget {
         let before = existing ?? Set(windowIDs(pid: pid))
         var asked = 0
         for attempt in 0..<40 {
@@ -313,7 +313,17 @@ final class WindowTarget {
             }
             // When the caller opened a specific file/folder via `-- <args>`, wait briefly (~1.5s) for the newly
             // spawned window instead of grabbing an unrelated already-open window of the same app.
-            if let existing, attempt < 10 {
+            if let document {
+                targets = targets.filter { t in
+                    var value: CFTypeRef?
+                    if let ax = t.ax,
+                       AXUIElementCopyAttributeValue(ax, kAXDocumentAttribute as CFString, &value) == .success,
+                       let path = value as? String, let url = URL(string: path), url.isFileURL {
+                        return url.resolvingSymlinksInPath() == document.resolvingSymlinksInPath()
+                    }
+                    return !before.contains(t.windowID)
+                }
+            } else if let existing, attempt < 10 {
                 let brandNew = targets.filter { !existing.contains($0.windowID) }
                 if !brandNew.isEmpty {
                     targets = brandNew
@@ -335,7 +345,7 @@ final class WindowTarget {
                 if attempt >= 2, app?.isHidden == true {
                     app?.unhide()
                 }
-                if asked == 0, attempt >= 3, let url = app?.bundleURL {
+                if document == nil, asked == 0, attempt >= 3, let url = app?.bundleURL {
                     asked = 1
                     log("no window: reopening \(url.lastPathComponent)")
                     let p = Process()
@@ -379,11 +389,37 @@ final class WindowTarget {
 
 func normalize(_ s: String) -> String { s.lowercased().filter { !$0.isWhitespace } }
 
+func documentToOpen(_ query: String) throws -> URL? {
+    let url = URL(fileURLWithPath: (query as NSString).expandingTildeInPath).standardizedFileURL
+    guard url.pathExtension.lowercased() != "app" else { return nil }
+    var directory: ObjCBool = false
+    if FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) {
+        return directory.boolValue ? nil : url
+    }
+    if query.contains("/") { throw AppError("file does not exist: \(url.path)") }
+    return nil
+}
+
 func resolveApp(
     _ query: String,
     launchHidden: Bool = false,
-    appArgs: [String] = []
+    appArgs: [String] = [],
+    document: URL? = nil
 ) async throws -> (app: NSRunningApplication, launched: Bool, existingWindows: Set<CGWindowID>?) {
+    if let document {
+        guard appArgs.isEmpty else { throw AppError("arguments after -- require an explicit app") }
+        let workspace = NSWorkspace.shared
+        guard let handler = workspace.urlForApplication(toOpen: document) else {
+            throw AppError("no default app for \(document.path)")
+        }
+        let running = workspace.runningApplications.first { $0.bundleURL?.standardizedFileURL == handler.standardizedFileURL }
+        let before = running.map { Set(WindowTarget.windowIDs(pid: $0.processIdentifier)) } ?? []
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.hides = launchHidden && running == nil
+        let app = try await workspace.open([document], withApplicationAt: handler, configuration: configuration)
+        return (app, running == nil, before)
+    }
     let q = normalize(query)
     func names(_ app: NSRunningApplication) -> [String] {
         [app.bundleIdentifier, app.localizedName, app.bundleURL?.deletingPathExtension().lastPathComponent]

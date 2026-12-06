@@ -26,6 +26,7 @@ Use it in a pane:
 
 ```sh
 terminal-app open Calculator
+terminal-app open ~/Downloads/movie.mov               # open in a pane with the file’s default app
 terminal-app open "Visual Studio Code" -- .          # arguments for the app (folders, files, URLs)
 terminal-app open --window notes TextEdit            # one window of a running app
 ```
