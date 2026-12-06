@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import Foundation
 import os
@@ -38,6 +39,7 @@ final class InputTap: @unchecked Sendable {
         var targetWindow: CGWindowID = 0
         var offset: CGPoint?
         var layout = Layout()
+        var usesInputMethod = false
         var paneFocused = true
         var released = false
         var hostChords: Set<Chord> = []
@@ -180,6 +182,7 @@ final class InputTap: @unchecked Sendable {
     }
 
     deinit {
+        if let sourceObserver { DistributedNotificationCenter.default().removeObserver(sourceObserver) }
         refreshTimer?.cancel()
         if darwinObserverRegistered {
             CFNotificationCenterRemoveObserver(
@@ -312,7 +315,22 @@ final class InputTap: @unchecked Sendable {
         }
     }
 
+    private var sourceObserver: NSObjectProtocol?
+
+    private func refreshInputSource() {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let property = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) else { return }
+        let type = Unmanaged<CFString>.fromOpaque(property).takeUnretainedValue()
+        state.withLock { $0.usesInputMethod = type == kTISTypeKeyboardInputMode || type == kTISTypeKeyboardInputMethodWithoutModes }
+    }
+
+
     func start() {
+        sourceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil, queue: .main
+        ) { [weak self] _ in self?.refreshInputSource() }
+        refreshInputSource()
         registerFocusCoordination()
         let timer = DispatchSource.makeTimerSource(queue: refresher)
         timer.schedule(deadline: .now(), repeating: 0.1)
@@ -871,35 +889,23 @@ final class InputTap: @unchecked Sendable {
             }
         }
 
+        // JIS Eisu/Kana and the system input-source shortcut belong to the host.
+        if keyCode == 102 || keyCode == 104 || (keyCode == 49 && flags == .maskControl) {
+            return pass(event)
+        }
+        // The frontmost terminal owns the native preedit and candidate window. Its PTY
+        // receives only committed text, or an editing key the input method didn't consume.
+        if s.usesInputMethod, flags.subtracting(.maskShift).isEmpty,
+           (keyCode <= 51 || keyCode == 53 || (123...126).contains(keyCode) || [97, 98, 100, 101, 109].contains(keyCode)) {
+            return pass(event)
+        }
+
         guard let ev = event.copy() else { return nil }
         let isDown = type == .keyDown
         let shortcutKey = flags.contains(.maskCommand) ? Self.shortcutCharacter(event, flags: flags) : nil
         deliverQueue.async { [self] in
             let st = state.withLock { $0 }
-            // A sheet or Open/Save panel over the middle of the pane gets the keys; once it's gone,
-            // the main window again.
-            var keyDest = lastKeyTarget ?? (targetPID, st.targetWindow)
-            // Looked up again at most every 150 ms: typing doesn't wait on the WindowServer per key.
-            let now = ProcessInfo.processInfo.systemUptime
-            if st.layout.content.width > 0, now - keyTargetCheckedAt > 0.15 {
-                keyTargetCheckedAt = now
-                let center = CGPoint(x: st.layout.content.midX, y: st.layout.content.midY)
-                if let hit = SkyLight.findWindow(at: center), hit.pid == targetPID, hit.windowID != st.targetWindow {
-                    let d = resolveDestination(hit: hit, mapped: center, s: st)
-                    keyDest = (d.pid, d.wid)
-                } else if keyDest.pid != targetPID || keyDest.wid != st.targetWindow {
-                    if SkyLight.windowBounds(keyDest.wid).map({ st.layout.content.intersects($0) }) != true {
-                        keyDest = (targetPID, st.targetWindow)
-                    }
-                }
-                lastKeyTarget = keyDest
-            }
-            if awakeWindows.insert(keyDest.wid).inserted {
-                SkyLight.silentActivate(pid: keyDest.pid, windowID: keyDest.wid)
-            } else if isDown, now - lastKeyAt > 0.5 {
-                SkyLight.markActive(pid: keyDest.pid, windowID: keyDest.wid)
-            }
-            if isDown { lastKeyAt = now }
+            let keyDest = keyboardDestination(st, isDown: isDown)
             // A cmd shortcut: AppKit only looks in the menus of the active app, and the app is
             // never activated, so its menu item is pressed through Accessibility (the key up too
             // is dropped). Keys that aren't a menu shortcut (cmd+arrows in text) are posted.
@@ -916,6 +922,68 @@ final class InputTap: @unchecked Sendable {
             SkyLight.postEvent(Self.freshKey(like: ev) ?? ev, toPid: keyDest.pid, windowID: keyDest.wid)
         }
         return nil
+    }
+
+    private func keyboardDestination(_ st: State, isDown: Bool) -> (pid: pid_t, wid: CGWindowID) {
+        // A sheet or Open/Save panel over the middle of the pane gets the keys; once it's gone,
+        // the main window again.
+        var keyDest = lastKeyTarget ?? (targetPID, st.targetWindow)
+        // Looked up again at most every 150 ms: typing doesn't wait on the WindowServer per key.
+        let now = ProcessInfo.processInfo.systemUptime
+        if st.layout.content.width > 0, now - keyTargetCheckedAt > 0.15 {
+            keyTargetCheckedAt = now
+            let center = CGPoint(x: st.layout.content.midX, y: st.layout.content.midY)
+            if let hit = SkyLight.findWindow(at: center), hit.pid == targetPID, hit.windowID != st.targetWindow {
+                let d = resolveDestination(hit: hit, mapped: center, s: st)
+                keyDest = (d.pid, d.wid)
+            } else if keyDest.pid != targetPID || keyDest.wid != st.targetWindow {
+                if SkyLight.windowBounds(keyDest.wid).map({ st.layout.content.intersects($0) }) != true {
+                    keyDest = (targetPID, st.targetWindow)
+                }
+            }
+            lastKeyTarget = keyDest
+        }
+        if awakeWindows.insert(keyDest.wid).inserted {
+            SkyLight.silentActivate(pid: keyDest.pid, windowID: keyDest.wid)
+        } else if isDown, now - lastKeyAt > 0.5 {
+            SkyLight.markActive(pid: keyDest.pid, windowID: keyDest.wid)
+        }
+        if isDown { lastKeyAt = now }
+        return keyDest
+    }
+
+    func receiveTerminalInput(text: String? = nil, key: CGKeyCode? = nil, shift: Bool = false) {
+        deliverQueue.async { [self] in
+            let s = state.withLock { $0 }
+            guard s.usesInputMethod, s.paneFocused, !s.released, SkyLight.frontmostPID() == s.hostPID else { return }
+            let dest = keyboardDestination(s, isDown: true)
+            func send(_ code: CGKeyCode, _ units: [UniChar]) {
+                for down in [true, false] {
+                    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else { continue }
+                    event.flags = shift ? .maskShift : []
+                    if !units.isEmpty { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
+                    SkyLight.postEvent(event, toPid: dest.pid, windowID: dest.wid)
+                }
+            }
+            if let text {
+                // Insert the entire commit (including a replacement selection) in controls
+                // that expose AXSelectedText. Other apps receive targeted Unicode events.
+                let app = AXUIElementCreateApplication(dest.pid)
+                var focused: CFTypeRef?
+                var wid: CGWindowID = 0
+                if AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+                   let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+                    let element = focused as! AXUIElement
+                    if _AXUIElementGetWindow(element, &wid) == .success, wid == dest.wid,
+                       AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
+                        return
+                    }
+                }
+                for scalar in text.unicodeScalars { send(0, Array(scalar.utf16)) }
+            } else if let key {
+                send(key, [])
+            }
+        }
     }
 
     /// Returns true if `(mapped, winLoc)` is on a window resize border or empty draggable titlebar chrome

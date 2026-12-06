@@ -566,6 +566,13 @@ final class Session: @unchecked Sendable {
         let t = Thread { [unowned self] in
             var buf = [UInt8](repeating: 0, count: 8192)
             while true {
+                if self.parser.pendingEscape {
+                    var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+                    if poll(&fd, 1, 40) == 0 {
+                        let events = self.parser.finishEscape()
+                        self.inputQueue.async { self.handle(events) }
+                    }
+                }
                 let n = read(STDIN_FILENO, &buf, buf.count)
                 if n < 0, errno == EINTR { continue }
                 if n <= 0 { DispatchQueue.main.async { self.shutdown(message: nil) }; return }
@@ -580,6 +587,8 @@ final class Session: @unchecked Sendable {
     private func handle(_ events: [InputEvent]) {
         for ev in events {
             switch ev {
+            case let .text(text): inputTap?.receiveTerminalInput(text: text)
+            case let .key(code, shift): inputTap?.receiveTerminalInput(key: code, shift: shift)
             case .quit:
                 DispatchQueue.main.async { self.shutdown(message: nil) }
                 return

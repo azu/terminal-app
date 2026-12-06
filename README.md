@@ -35,7 +35,9 @@ In the pane: the window's **red button** or **ctrl+q** closes it, **ctrl+esc** g
 keyboard back to the terminal. Everything else is the app's: clicks, drags, scroll, hover,
 the keyboard, cmd-shortcuts. Pointer movement is forwarded to the target window. Controls
 that expose macOS accessibility actions for hover can also show and dismiss their alternate UI.
-Controls that depend on native tracking-area entry and exit can behave differently in a pane. `terminal-app doctor` checks permissions and leftovers.
+Controls that depend on native tracking-area entry and exit can behave differently in a pane. With a macOS input method selected, compose and choose candidates
+in the host terminal. Confirming the conversion sends the text to the app in the pane.
+`terminal-app doctor` checks permissions and leftovers.
 
 ## How it works
 
